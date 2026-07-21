@@ -1,17 +1,21 @@
-"""Shared helpers for parsing and re-emitting ``<table>`` markup.
+"""
+table_markup.py - 表格标记解析和重新输出的共享工具
 
-These primitives are used by the paragraph-semantic chunker (TableRowSplit
-oversized-table re-split) and by the native multimodal surrounding-context
-extractor.  Both call sites need to:
+【文件作用】
+本文件提供解析和重新输出 <table> 标记的共享工具函数。
 
-* recognise a post-rewrite ``<table id="…" format="…">…</table>`` tag,
-* decide whether the body is JSON or HTML,
-* enumerate row-level units (JSON list items or HTML ``<tr>`` rows along
-  with their ``<thead>`` / ``<tbody>`` / ``<tfoot>`` wrappers), and
-* re-serialise a subset of rows while preserving the structural wrappers.
+【使用场景】
+1. 段落语义分块器 - 超大表格的重新分割
+2. 原生多模态周围上下文提取器
 
-Keeping the regexes and helpers in one place avoids subtle drift when
-either consumer evolves.
+【主要功能】
+- 识别 <table id="…" format="…">…</table> 标签
+- 判断表格体是 JSON 还是 HTML 格式
+- 枚举行级单元（JSON 列表项或 HTML <tr> 行）
+- 重新序列化行子集，保留结构包装器
+
+将正则表达式和工具函数集中在一处，
+避免不同使用者之间的微妙差异。
 """
 
 from __future__ import annotations

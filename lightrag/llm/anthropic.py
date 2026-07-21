@@ -1,10 +1,26 @@
-from ..utils import verbose_debug, VERBOSE_DEBUG
-import sys
-import os
-import logging
-import warnings
-from typing import Any, Union, AsyncIterator
-import pipmaster as pm  # Pipmaster for dynamic library install
+"""
+anthropic.py - Anthropic Claude LLM 接口
+
+【文件作用】
+本文件实现了与 Anthropic Claude API 的交互：
+- anthropic_complete_if_cache(): LLM 文本生成（带缓存和重试）
+
+【什么是 Claude？】
+Claude 是 Anthropic 公司开发的大语言模型系列，
+以安全性和有用性著称，包括 Claude 3 Opus/Sonnet/Haiku 等。
+
+【核心特性】
+1. 自动重试：网络错误、速率限制时自动重试
+2. 缓存支持：相同 prompt 不重复调用 API
+3. 流式输出：支持逐字返回结果
+"""
+from ..utils import verbose_debug, VERBOSE_DEBUG  # 详细调试工具
+import sys  # 系统相关
+import os  # 操作系统接口
+import logging  # 日志
+import warnings  # 警告
+from typing import Any, Union, AsyncIterator  # 类型提示
+import pipmaster as pm  # 自动安装依赖
 
 if sys.version_info < (3, 9):
     from typing import AsyncIterator

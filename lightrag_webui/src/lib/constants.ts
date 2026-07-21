@@ -1,18 +1,48 @@
+/**
+ * constants.ts - 前端全局常量定义
+ *
+ * 【文件作用】
+ * 本文件定义了前端应用中使用的全局常量：
+ * - API 基础 URL 和路径前缀
+ * - 图谱可视化颜色配置
+ * - 网站基本信息（名称、描述）
+ * - 按钮样式配置
+ *
+ * 【什么是常量？】
+ * 常量是不会改变的值，用 const 关键字声明。
+ * 将常量集中定义在一个文件中，方便统一管理和修改。
+ */
+
+// 导入按钮变体类型
 import { ButtonVariantType } from '@/components/ui/Button'
+// 导入路径前缀规范化工具
 import { normalizeApiPrefix, normalizeWebuiPrefix } from '@/lib/pathPrefix'
+// 导入运行时配置获取函数
 import { getRuntimeApiPrefix, getRuntimeWebuiPrefix } from '@/lib/runtimeConfig'
 
+// ==================== API 路径配置 ====================
+// 后端 API 基础 URL（如 "/api"）
 export const backendBaseUrl = normalizeApiPrefix(getRuntimeApiPrefix())
+// WebUI 路径前缀（如 "/webui"）
 export const webuiPrefix = normalizeWebuiPrefix(getRuntimeWebuiPrefix())
 
+// ==================== 按钮样式配置 ====================
+// 控制按钮的默认变体样式（'ghost' = 透明背景，悬停时显示）
 export const controlButtonVariant: ButtonVariantType = 'ghost'
 
-export const labelColorDarkTheme = '#FFFFFF'
-export const LabelColorHighlightedDarkTheme = '#000000'
-export const labelColorLightTheme = '#000'
+// ==================== 图谱可视化颜色配置 ====================
+// 【什么是暗色/亮色主题？】
+// 暗色主题：深色背景 + 浅色文字（适合夜间使用）
+// 亮色主题：浅色背景 + 深色文字（适合白天使用）
 
-export const nodeColorDisabled = '#E2E2E2'
-export const nodeBorderColor = '#EEEEEE'
+// 暗色主题下的标签颜色
+export const labelColorDarkTheme = '#FFFFFF'  // 白色
+export const LabelColorHighlightedDarkTheme = '#000000'  // 黑色（高亮时）
+export const labelColorLightTheme = '#000'  // 亮色主题下的标签颜色（黑色）
+
+// 节点颜色配置
+export const nodeColorDisabled = '#E2E2E2'  // 禁用节点颜色（浅灰色）
+export const nodeBorderColor = '#EEEEEE'    // 节点边框颜色
 export const nodeBorderColorSelected = '#F57F17'
 
 export const edgeColorDarkTheme = '#888888'

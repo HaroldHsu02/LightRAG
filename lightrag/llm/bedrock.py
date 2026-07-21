@@ -1,18 +1,39 @@
-import copy
-import inspect
-import json
-import logging
-import warnings
+"""
+bedrock.py - AWS Bedrock LLM 和嵌入接口
 
-import pipmaster as pm  # Pipmaster for dynamic library install
+【文件作用】
+本文件实现了与 AWS Bedrock 服务的交互：
+- bedrock_complete_if_cache(): LLM 文本生成（带缓存和重试）
+- bedrock_embed(): 文本嵌入（将文本转为向量）
 
+【什么是 AWS Bedrock？】
+AWS Bedrock 是亚马逊云提供的托管 AI 模型服务，
+可以通过统一 API 访问多种大语言模型（Claude、Llama、Mistral 等）。
+本文件使用 aioboto3（异步 AWS SDK）与 Bedrock 交互。
+
+【核心特性】
+1. 自动重试：网络错误时自动重试
+2. 缓存支持：相同 prompt 不重复调用
+3. 流式输出：支持逐字返回
+4. 多模型支持：通过 model 参数切换不同模型
+"""
+import copy  # 深拷贝
+import inspect  # 反射（检查函数签名）
+import json  # JSON 序列化
+import logging  # 日志
+import warnings  # 警告
+
+import pipmaster as pm  # 自动安装依赖
+
+# 自动安装 aioboto3（异步 AWS SDK）
 if not pm.is_installed("aioboto3"):
     pm.install("aioboto3")
-import aioboto3
-import numpy as np
+import aioboto3  # 异步 AWS SDK
+import numpy as np  # 数值计算（向量操作）
+# 导入重试库
 from tenacity import (
-    retry,
-    stop_after_attempt,
+    retry,  # 重试装饰器
+    stop_after_attempt,  # 停止条件
     wait_exponential,
     retry_if_exception_type,
 )

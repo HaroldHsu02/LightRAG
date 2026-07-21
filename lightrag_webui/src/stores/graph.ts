@@ -1,76 +1,133 @@
-import { create } from 'zustand'
-import { createSelectors } from '@/lib/utils'
-import { DirectedGraph } from 'graphology'
-import MiniSearch from 'minisearch'
-import { resolveNodeColor, DEFAULT_NODE_COLOR } from '@/utils/graphColor'
+/**
+ * 图谱状态管理 —— 知识图谱可视化的核心状态
+ *
+ * 【文件作用】
+ * 本文件管理知识图谱可视化所需的所有状态：
+ * - RawGraph: 原始图数据（节点和边的数组）
+ * - 图搜索索引（MiniSearch 全文搜索）
+ * - 布局管理（ForceAtlas2 力导向布局）
+ * - 选中状态（选中的节点/边）
+ *
+ * 【什么是图可视化？】
+ * 知识图谱由节点（实体）和边（关系）组成。
+ * 可视化就是把这些节点和边画在屏幕上，
+ * 让用户可以直观地看到知识之间的联系。
+ *
+ * 【graphology 是什么？】
+ * graphology 是一个 JavaScript 图数据结构库，
+ * 用于存储和操作图（节点 + 边）。
+ *
+ * 【MiniSearch 是什么？】
+ * MiniSearch 是一个轻量级的全文搜索库，
+ * 用于在图谱中快速搜索节点。
+ */
 
-// Minimal imperative handle the store needs to own a running layout: enough to
-// terminate the previous one before a new layout takes over.
+// ==================== 导入依赖 ====================
+import { create } from 'zustand'  // Zustand 状态管理
+import { createSelectors } from '@/lib/utils'  // 选择器工具
+import { DirectedGraph } from 'graphology'  // 有向图数据结构
+import MiniSearch from 'minisearch'  // 全文搜索库
+import { resolveNodeColor, DEFAULT_NODE_COLOR } from '@/utils/graphColor'  // 节点颜色
+
+// ==================== 布局管理接口 ====================
+// 布局监督器句柄：用于终止正在运行的布局算法
+// 当启动新布局时，需要先终止旧布局
 export interface LayoutSupervisorHandle {
-  kill: () => void
+  kill: () => void  // 终止布局
 }
 
+// 创建带原因的错误对象（用于错误链）
 const createErrorWithCause = (message: string, cause: unknown): Error => {
   const error = new Error(message) as Error & { cause?: unknown }
-  error.cause = cause
+  error.cause = cause  // 附加原始错误作为原因
   return error
 }
 
+// ==================== 原始图数据类型 ====================
+
+// 原始节点类型（从后端 API 获取的节点数据）
 export type RawNodeType = {
-  // for NetworkX: id is identical to properties['entity_id']
-  // for Neo4j: id is unique identifier for each node
-  id: string
-  labels: string[]
-  properties: Record<string, any>
+  // 对于 NetworkX: id 与 properties['entity_id'] 相同
+  // 对于 Neo4j: id 是每个节点的唯一标识符
+  id: string                    // 节点 ID
+  labels: string[]              // 节点标签（实体类型）
+  properties: Record<string, any>  // 节点属性（名称、描述等）
 
-  size: number
-  x: number
-  y: number
-  color: string
+  size: number    // 节点大小（通常基于度数）
+  x: number       // X 坐标（布局算法计算）
+  y: number       // Y 坐标（布局算法计算）
+  color: string   // 节点颜色（基于标签）
 
-  degree: number
+  degree: number  // 度数（连接的边数）
 }
 
+// 原始边类型（从后端 API 获取的边数据）
 export type RawEdgeType = {
-  // for NetworkX: id is "source-target"
-  // for Neo4j: id is unique identifier for each edge
-  id: string
-  source: string
-  target: string
-  type?: string
-  properties: Record<string, any>
-  // dynamicId: key for sigmaGraph
+  // 对于 NetworkX: id 是 "source-target" 格式
+  // 对于 Neo4j: id 是每个边的唯一标识符
+  id: string                    // 边 ID
+  source: string                // 起始节点 ID
+  target: string                // 目标节点 ID
+  type?: string                 // 关系类型
+  properties: Record<string, any>  // 边属性（描述等）
+  // dynamicId: sigmaGraph 的键（用于动态更新）
   dynamicId: string
 }
 
 /**
- * Interface for tracking edges that need updating when a node ID changes
+ * 边更新跟踪接口
+ * 当节点 ID 变化时，需要更新相关的边
  */
 interface EdgeToUpdate {
-  originalDynamicId: string
-  newEdgeId: string
-  edgeIndex: number
+  originalDynamicId: string  // 原始动态 ID
+  newEdgeId: string          // 新边 ID
+  edgeIndex: number          // 边在数组中的索引
 }
 
+// ==================== 原始图类 ====================
+
+/**
+ * RawGraph - 原始图数据结构
+ *
+ * 【作用】
+ * 存储从后端获取的原始图数据（节点和边的数组），
+ * 并提供快速的查找索引。
+ *
+ * 【为什么需要索引映射？】
+ * 如果每次查找节点都要遍历整个数组，效率很低（O(n)）。
+ * 使用映射表（nodeIdMap），可以直接通过 ID 找到索引（O(1)）。
+ */
 export class RawGraph {
-  nodes: RawNodeType[] = []
-  edges: RawEdgeType[] = []
-  // nodeIDMap: map node id to index in nodes array (SigmaGraph has nodeId as key)
+  nodes: RawNodeType[] = []  // 所有节点
+  edges: RawEdgeType[] = []  // 所有边
+  // nodeIdMap: 节点 ID → nodes 数组索引的映射（SigmaGraph 以 nodeId 为键）
   nodeIdMap: Record<string, number> = {}
-  // edgeIDMap: map edge id to index in edges array (SigmaGraph not use id as key)
+  // edgeIdMap: 边 ID → edges 数组索引的映射
   edgeIdMap: Record<string, number> = {}
-  // edgeDynamicIdMap: map edge dynamic id to index in edges array (SigmaGraph has DynamicId as key)
+  // edgeDynamicIdMap: 边动态 ID → edges 数组索引的映射（SigmaGraph 以 DynamicId 为键）
   edgeDynamicIdMap: Record<string, number> = {}
 
+  /**
+   * 根据节点 ID 获取节点
+   * @param nodeId 节点 ID
+   * @returns 节点对象，不存在时返回 undefined
+   */
   getNode = (nodeId: string) => {
-    const nodeIndex = this.nodeIdMap[nodeId]
+    const nodeIndex = this.nodeIdMap[nodeId]  // 从映射表查找索引
     if (nodeIndex !== undefined) {
-      return this.nodes[nodeIndex]
+      return this.nodes[nodeIndex]  // 通过索引获取节点
     }
     return undefined
   }
 
+  /**
+   * 根据边 ID 获取边
+   * @param edgeId 边 ID
+   * @param dynamicId 是否使用动态 ID 查找（默认 true）
+   * @returns 边对象，不存在时返回 undefined
+   */
   getEdge = (edgeId: string, dynamicId: boolean = true) => {
+    // 根据参数选择使用哪个映射表
     const edgeIndex = dynamicId ? this.edgeDynamicIdMap[edgeId] : this.edgeIdMap[edgeId]
     if (edgeIndex !== undefined) {
       return this.edges[edgeIndex]

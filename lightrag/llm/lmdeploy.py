@@ -1,8 +1,28 @@
+"""
+lmdeploy.py - LMDeploy 本地 LLM 推理接口
+
+【文件作用】
+本文件实现了使用 LMDeploy 在本地运行 LLM 推理：
+- lmdeploy_model_complete_if_cache(): LLM 文本生成（带缓存和重试）
+
+【什么是 LMDeploy？】
+LMDeploy 是一个高效的 LLM 部署和推理框架，
+支持模型压缩、量化和加速推理，
+适合在本地 GPU 上高效运行大语言模型。
+
+【核心特性】
+1. 自动重试：网络错误、速率限制、超时时自动重试
+2. 缓存支持：相同 prompt 不重复调用
+3. 流式输出：支持逐字返回结果
+"""
+
+# 导入 warnings - 用于发出警告信息
 import warnings
 
-import pipmaster as pm  # Pipmaster for dynamic library install
+# 导入 pipmaster - 自动安装缺失依赖
+import pipmaster as pm
 
-# install specific modules
+# 自动安装 lmdeploy（如果尚未安装）
 if not pm.is_installed("lmdeploy"):
     pm.install("lmdeploy[all]")
 

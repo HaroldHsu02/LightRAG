@@ -1,52 +1,67 @@
 #!/usr/bin/env python3
-"""
-Diagnostic tool to check LightRAG initialization status.
+"""LightRAG 初始化状态诊断工具
 
-This tool helps developers verify that their LightRAG instance is properly
-initialized and ready to use. It should be called AFTER initialize_storages()
-to validate that all components are correctly set up.
+【文件作用】
+本文件是一个诊断工具，帮助开发者检查 LightRAG 实例是否正确初始化。
+最常见的错误是忘记调用 await rag.initialize_storages()，
+本工具可以检测这类问题并给出修复建议。
 
-Usage:
-    # Basic usage in your code:
+【什么是初始化？】
+LightRAG 创建后不能直接使用，必须先初始化存储后端。
+就像数据库连接需要先“连接”才能“查询”一样。
+
+【使用方法】
+    # 在你的代码中使用：
     rag = LightRAG(...)
     await rag.initialize_storages()
-    await check_lightrag_setup(rag, verbose=True)
+    await check_lightrag_setup(rag, verbose=True)  # 检查是否初始化成功
 
-    # Run demo from command line:
+    # 命令行演示：
     python -m lightrag.tools.check_initialization --demo
+
+【检查项目】
+- 存储状态是否为 INITIALIZED
+- 10 个存储组件是否都存在
+- 管道状态是否已初始化
 """
 
-import asyncio
-import sys
-from pathlib import Path
+import asyncio  # 异步编程库（LightRAG 全部使用异步操作）
+import sys      # 系统模块，用于修改导入路径
+from pathlib import Path  # 路径操作工具
 
-# Add parent directory to path for imports
+# 将项目根目录添加到 Python 导入路径
+# 这样可以直接运行本文件而不需要先安装包
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 
-from lightrag import LightRAG
-from lightrag.base import StoragesStatus
+from lightrag import LightRAG  # LightRAG 主类
+from lightrag.base import StoragesStatus  # 存储状态枚举（UNINITIALIZED/INITIALIZED）
 
 
 async def check_lightrag_setup(rag_instance: LightRAG, verbose: bool = False) -> bool:
-    """
-    Check if a LightRAG instance is properly initialized.
+    """检查 LightRAG 实例是否正确初始化
 
-    Args:
-        rag_instance: The LightRAG instance to check
-        verbose: If True, print detailed diagnostic information
+    【检查流程】
+    1. 检查 _storages_status 是否为 INITIALIZED
+    2. 检查 10 个存储组件是否都存在且已初始化
+    3. 检查管道状态是否可用
 
-    Returns:
-        True if properly initialized, False otherwise
+    参数：
+        rag_instance: 要检查的 LightRAG 实例
+        verbose: 是否显示详细信息（True=显示每个组件状态）
+    返回值：
+        True = 初始化正确，False = 存在问题
     """
-    issues = []
-    warnings = []
+    issues = []    # 严重问题列表（导致无法使用）
+    warnings = []  # 警告列表（可能正常）
 
     print("🔍 Checking LightRAG initialization status...\n")
 
-    # Check storage initialization status
+    # 第1步：检查存储初始化状态
     if not hasattr(rag_instance, "_storages_status"):
+        # 连状态属性都没有，说明实例创建有问题
         issues.append("LightRAG instance missing _storages_status attribute")
     elif rag_instance._storages_status != StoragesStatus.INITIALIZED:
+        # 状态不是 INITIALIZED，说明没调用 initialize_storages()
         issues.append(
             f"Storages not initialized (status: {rag_instance._storages_status.name})"
         )

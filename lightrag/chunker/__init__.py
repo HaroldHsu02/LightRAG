@@ -1,66 +1,54 @@
-"""LightRAG chunking strategies.
+"""
+chunker/__init__.py - LightRAG 分块策略模块
 
-Two contracts coexist intentionally:
+【文件作用】
+本模块是 LightRAG 分块策略的入口，导出所有可用的分块函数。
 
-  - **Legacy contract** — :func:`chunking_by_token_size` keeps its
-    historical 6-positional-arg signature
+【什么是分块（Chunking）？】
+分块是将长文档切分成小块的过程。
+因为 LLM 有上下文窗口限制，不能一次处理整篇文档，
+所以需要先将文档切分成合适大小的小块，然后逐块提取知识。
 
-        ``(tokenizer, content, split_by_character,
-            split_by_character_only, chunk_overlap_token_size,
-            chunk_token_size)``
+【两种分块契约】
 
-    so externally-supplied :attr:`lightrag.LightRAG.chunking_func`
-    implementations continue to work unchanged. The legacy contract is
-    only invoked when ``process_options`` does NOT specify a chunking
-    selector (i.e. ``chunking_explicit`` is False) — typically direct
-    :meth:`LightRAG.ainsert` calls with raw text.
+1. 传统契约 - chunking_by_token_size:
+   保持历史 6 参数签名，用于外部提供的自定义分块函数。
+   仅在 process_options 未指定分块策略时使用。
 
-  - **File-chunker contract** — for documents whose ``process_options``
-    explicitly selects a chunking strategy, the file-based dispatcher in
-    ``_PipelineMixin.process_single_document`` reads
-    ``doc_process_opts.chunking`` and routes to a chunker following the
-    standardized signature
+2. 文件分块契约 - 用于显式选择分块策略的文档：
+   - "F" 策略: chunking_by_fixed_token - 固定 token 数分块
+   - "R" 策略: chunking_by_recursive_character - 递归字符分块
+   - "V" 策略: chunking_by_semantic_vector - 向量语义分块
+   - "P" 策略: chunking_by_paragraph_semantic - 段落语义分块
 
-        ``(tokenizer, content, chunk_token_size, *,
-            <strategy-specific kwargs>)``
+【四种分块策略详解】
+- F (Fixed): 按固定 token 数切分，最简单快速
+- R (Recursive): 按分隔符层级递归切分，尊重段落/句子边界
+- V (Vector): 用嵌入向量检测语义边界，最智能但最慢
+- P (Paragraph): 按段落和标题结构切分，适合结构化文档
 
-    Currently shipped file chunkers:
-
-      - :func:`chunking_by_fixed_token` — the ``"F"`` strategy. Same
-        algorithm as :func:`chunking_by_token_size`, surfaced under the
-        new contract.
-      - :func:`chunking_by_recursive_character` — the ``"R"`` strategy.
-        Wraps LangChain ``RecursiveCharacterTextSplitter``; recursively
-        splits on a separator cascade with token-aware sizing.
-      - :func:`chunking_by_semantic_vector` — the ``"V"`` strategy.
-        Wraps LangChain ``SemanticChunker``; sentence-level embedding
-        similarity finds breakpoints. Async; needs an
-        :class:`~lightrag.utils.EmbeddingFunc`.
-      - :func:`chunking_by_paragraph_semantic` — the ``"P"`` strategy.
-        Heading-aware semantic chunker; consumes the docx-native
-        ``.blocks.jsonl`` sidecar. Falls back to R when the sidecar is
-        missing or unreadable.
-
-See ``docs/ParagraphSemanticChunking-zh.md`` for the algorithm behind
-the ``"P"`` strategy and ``docs/FileProcessingConfiguration-zh.md`` for
-how ``process_options`` and the new ``chunk_options`` snapshot drive
-chunker selection per document.
+详见 docs/ParagraphSemanticChunking-zh.md 和 docs/FileProcessingConfiguration-zh.md
 """
 
+# 导入段落语义分块函数（"P" 策略）
 from lightrag.chunker.paragraph_semantic import chunking_by_paragraph_semantic
+# 导入递归字符分块函数（"R" 策略）
 from lightrag.chunker.recursive_character import (
     chunking_by_recursive_character,
 )
+# 导入向量语义分块函数（"V" 策略）
 from lightrag.chunker.semantic_vector import chunking_by_semantic_vector
+# 导入固定 token 分块函数（"F" 策略和传统契约）
 from lightrag.chunker.token_size import (
     chunking_by_fixed_token,
     chunking_by_token_size,
 )
 
+# 定义模块的公开 API（from lightrag.chunker import * 时导出的名称）
 __all__ = [
-    "chunking_by_fixed_token",
-    "chunking_by_paragraph_semantic",
-    "chunking_by_recursive_character",
-    "chunking_by_semantic_vector",
-    "chunking_by_token_size",
+    "chunking_by_fixed_token",           # F 策略：固定 token 数分块
+    "chunking_by_paragraph_semantic",    # P 策略：段落语义分块
+    "chunking_by_recursive_character",   # R 策略：递归字符分块
+    "chunking_by_semantic_vector",       # V 策略：向量语义分块
+    "chunking_by_token_size",            # 传统契约：按 token 大小分块
 ]

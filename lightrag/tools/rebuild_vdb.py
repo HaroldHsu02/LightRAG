@@ -1,97 +1,84 @@
 #!/usr/bin/env python3
-"""
-Offline Vector Storage (VDB) Rebuild Tool for LightRAG
+"""LightRAG 向量数据库重建工具
 
-The knowledge graph and the text_chunks KV store are the authoritative data
-sources in LightRAG. If a vector storage write fails at runtime (e.g. during
-an entity editing with WebUI), graph and vector storage drift apart:
-graph records lose their vector counterparts (and stale vector records may
-remain). This tool restores consistency by dropping each vector storage and
-rebuilding it from scratch from its authoritative source:
+【文件作用】
+本文件是一个命令行工具，用于重建向量数据库（VDB）。
+当向量存储与知识图谱不一致时，可以用本工具从头重建。
 
-    entities_vdb       <- graph nodes
-    relationships_vdb  <- graph edges
-    chunks_vdb         <- text_chunks KV store
+【什么情况下需要重建？】
+1. 向量写入失败：编辑实体时向量写入失败，图和向量不一致
+2. 更换嵌入模型：新模型的向量空间与旧向量不兼容
+3. 数据损坏：向量数据意外损坏
 
-It can also be used after changing the embedding model or embedding
-dimension. Run it with the updated embedding configuration and rebuild all
-vector storages so stored vectors match the embedding space the server will
-query.
+【重建原理】
+知识图谱和 text_chunks 是“权威数据源”，
+向量数据库从它们重建：
+    entities_vdb       ← 从图节点重建
+    relationships_vdb  ← 从图边重建
+    chunks_vdb         ← 从 text_chunks KV 存储重建
 
-A diagnostic consistency check mode is also provided so users can decide
-whether a (potentially expensive, full re-embedding) rebuild is needed. The
-check itself only issues read queries and does not run a rebuild (no drop +
-re-embed). It is NOT, however, strictly side-effect-free: the tool
-initializes every storage on startup — the same initialization the server
-performs — and for some backends that includes schema/DDL setup and one-time
-legacy migrations (e.g. Qdrant upserts data into the new collection,
-PostgreSQL batch-inserts into the new table, Milvus may create a temp
-collection and drop/rename the original). Run it like a server startup, not
-like a pure read.
+【重要警告】
+运行本工具前必须停止 LightRAG 服务器！
 
-IMPORTANT: Shut down the LightRAG Server (and any other writers) before
-running this tool.
-
-Usage:
+【使用方法】
     lightrag-rebuild-vdb
-    # or
+    # 或
     python -m lightrag.tools.rebuild_vdb
 
-Configuration is read from .env / environment variables, exactly like the
-LightRAG server (LIGHTRAG_GRAPH_STORAGE, LIGHTRAG_VECTOR_STORAGE,
-LIGHTRAG_KV_STORAGE, WORKSPACE, WORKING_DIR, EMBEDDING_* ...). The embedding
-function is constructed through the same factory the server uses, so rebuilt
-vectors live in exactly the same embedding space.
+【配置】
+从 .env / 环境变量读取配置，与 LightRAG 服务器相同。
 """
 
-import asyncio
-import os
-import sys
-import time
-from typing import Any, Callable, Dict, List
+import asyncio  # 异步编程库
+import os       # 操作系统接口
+import sys      # 系统模块
+import time     # 时间模块（计时）
+from typing import Any, Callable, Dict, List  # 类型提示
 
-from dotenv import load_dotenv
+from dotenv import load_dotenv  # 加载 .env 环境变量
 
-# Add project root to path for imports
+# 将项目根目录添加到 Python 导入路径
 sys.path.insert(
     0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 )
 
+# 导入 LightRAG 核心组件
 from lightrag.constants import (
-    DEFAULT_COSINE_THRESHOLD,
-    DEFAULT_EMBEDDING_BATCH_NUM,
+    DEFAULT_COSINE_THRESHOLD,    # 余弦相似度阈值
+    DEFAULT_EMBEDDING_BATCH_NUM, # 嵌入批处理大小
 )
-from lightrag.kg import STORAGE_ENV_REQUIREMENTS
-from lightrag.namespace import NameSpace
+from lightrag.kg import STORAGE_ENV_REQUIREMENTS  # 存储后端环境变量要求
+from lightrag.namespace import NameSpace  # 存储命名空间
 from lightrag.utils import (
-    EmbeddingFunc,
-    compute_mdhash_id,
-    get_env_value,
-    logger,
-    make_relation_vdb_ids,
-    safe_vdb_operation_with_exception,
-    setup_logger,
+    EmbeddingFunc,           # 嵌入函数包装类
+    compute_mdhash_id,       # 计算 MD5 哈希 ID
+    get_env_value,           # 获取环境变量值
+    logger,                  # 日志记录器
+    make_relation_vdb_ids,   # 生成关系向量 ID
+    safe_vdb_operation_with_exception,  # 安全的向量库操作
+    setup_logger,            # 设置日志
 )
 
-# NOTE: .env loading and logger setup are deferred to main() so that importing
-# this module as a library (see README "Library usage") has no side effects on
-# the caller's environment or logging configuration.
+# 注意：.env 加载和日志设置延迟到 main() 中执行
+# 这样作为库导入时不会产生副作用
 
-DEFAULT_BATCH_SIZE = 500
+# ==================== 配置常量 ====================
+DEFAULT_BATCH_SIZE = 500  # 每批处理的记录数
 
-# Flush deferred-embedding backends (nano/faiss compute embeddings in
-# index_done_callback) every N batches to bound memory usage.
+# 对于延迟嵌入后端（nano/faiss），每 N 批刷新一次
+# 以控制内存使用量
 FLUSH_EVERY_N_BATCHES = 10
 
-# Cap for listing missing items in the consistency report
+# 一致性报告中最多显示多少条缺失记录
 MAX_REPORTED_MISSING = 20
 
-# ANSI color codes for terminal output
-BOLD_CYAN = "\033[1;36m"
-BOLD_RED = "\033[1;31m"
-BOLD_GREEN = "\033[1;32m"
-RESET = "\033[0m"
+# 终端彩色输出代码
+BOLD_CYAN = "\033[1;36m"   # 青色加粗
+BOLD_RED = "\033[1;31m"    # 红色加粗
+BOLD_GREEN = "\033[1;32m"  # 绿色加粗
+RESET = "\033[0m"          # 重置颜色
 
+# 进度回调函数类型：接受 (current, total) 两个参数
 ProgressCallback = Callable[[int, int], None]
 
 

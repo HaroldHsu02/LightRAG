@@ -1,21 +1,63 @@
-import { ReactNode, useEffect, useMemo, useRef, memo, useState } from 'react' // Import useMemo
+/**
+ * ChatMessage.tsx - 聊天消息渲染组件
+ *
+ * 【文件作用】
+ * 本组件负责渲染 RAG 查询的对话消息，包括：
+ * - Markdown 格式渲染（标题、列表、链接等）
+ * - 代码高亮显示
+ * - 数学公式渲染（LaTeX）
+ * - Mermaid 图表渲染
+ * - 脚注/引用显示
+ * - 流式输出动画（打字机效果）
+ *
+ * 【什么是 Markdown？】
+ * Markdown 是一种轻量级标记语言，用简单符号表示格式：
+ * - # 标题
+ * - **加粗**
+ * - [链接](url)
+ * - `代码`
+ * LLM 的输出通常是 Markdown 格式。
+ */
+
+// 导入 React 核心 Hook 和工具：
+// - ReactNode: React 节点类型
+// - useEffect: 副作用 Hook
+// - useMemo: 缓存计算结果
+// - useRef: 引用对象
+// - memo: 组件性能优化（避免不必要的重新渲染）
+// - useState: 状态 Hook
+import { ReactNode, useEffect, useMemo, useRef, memo, useState } from 'react'
+// 导入消息类型定义
 import { Message } from '@/api/lightrag'
+// 导入主题 Hook（亮色/暗色）
 import useTheme from '@/hooks/useTheme'
+// 导入 className 合并工具
 import { cn } from '@/lib/utils'
 
+// 导入 Markdown 渲染相关库：
+// - ReactMarkdown: React 的 Markdown 渲染器
+// - remarkGfm: 支持 GitHub 风格 Markdown（表格、任务列表等）
+// - rehypeReact: 将 HTML 转为 React 元素
+// - rehypeRaw: 支持 Markdown 中的原始 HTML
+// - remarkMath: 支持数学公式（LaTeX）
+// - mermaid: 图表渲染库（流程图、序列图等）
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import rehypeReact from 'rehype-react'
 import rehypeRaw from 'rehype-raw'
 import remarkMath from 'remark-math'
 import mermaid from 'mermaid'
+// 导入自定义脚注插件
 import { remarkFootnotes } from '@/utils/remarkFootnotes'
 
 
+// 导入代码高亮组件和主题
 import { Prism as SyntaxHighlighter } from 'react-syntax-highlighter'
 import { oneLight, oneDark } from 'react-syntax-highlighter/dist/cjs/styles/prism'
 
+// 导入图标组件
 import { LoaderIcon, ChevronDownIcon } from 'lucide-react'
+// 导入国际化翻译 Hook
 import { useTranslation } from 'react-i18next'
 
 // KaTeX configuration options interface

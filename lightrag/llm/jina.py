@@ -1,7 +1,27 @@
-import os
-import pipmaster as pm  # Pipmaster for dynamic library install
+"""
+jina.py - Jina AI 嵌入和重排序接口
 
-# install specific modules
+【文件作用】
+本文件实现了与 Jina AI API 的交互：
+- jina_embed(): 文本嵌入（将文本转为向量）
+- jina_rerank(): 重排序（对检索结果重新排序）
+
+【什么是 Jina AI？】
+Jina AI 是一家专注于搜索和嵌入技术的公司，
+提供高质量的文本嵌入模型和重排序模型。
+
+【核心特性】
+1. 自动重试：网络错误时自动重试
+2. 支持多语言嵌入
+3. 支持批量嵌入
+"""
+
+# 导入 os - 操作系统接口（读取环境变量，如 JINA_API_KEY）
+import os
+# 导入 pipmaster - 自动安装缺失依赖
+import pipmaster as pm
+
+# 自动安装所需依赖
 if not pm.is_installed("aiohttp"):
     pm.install("aiohttp")
 if not pm.is_installed("tenacity"):

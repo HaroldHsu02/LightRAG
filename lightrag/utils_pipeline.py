@@ -1,17 +1,35 @@
-"""Pipeline-specific helpers for document status, identity, and content.
+"""
+utils_pipeline.py - 文档管道专用工具函数
 
-These helpers are shared by the LightRAG pipeline mixin (lightrag/pipeline.py)
-and by other LightRAG methods that touch the document ingestion paths
-(custom-chunks ingest, deletion, etc.). They are kept out of utils.py because
-they are tied to the doc_status / full_docs domain rather than to general
-text/token utilities.
+【文件作用】
+本文件提供文档状态、文档标识和内容处理的辅助函数。
+这些函数被 LightRAG 管道 Mixin (lightrag/pipeline.py)
+和其他涉及文档摄入路径的方法共享。
+
+【为什么单独一个文件？】
+这些函数与 doc_status/full_docs 领域相关，
+而不是通用的文本/token 工具，
+所以从 utils.py 中分离出来，保持职责清晰。
+
+【主要功能】
+- 文档状态字段访问
+- 文档标识（源键、内容哈希）
+- 解析产物路径解析
+- 解析器负载规范化
+- 多模态实体增强
+- 文档内容生成
 """
 
+# 启用延迟注解求值
 from __future__ import annotations
 
+# 导入 hashlib - 哈希算法库（计算文档内容哈希）
 import hashlib
+# 导入 json - JSON 数据解析和生成
 import json
+# 导入 os - 操作系统接口（文件路径操作）
 import os
+# 导入 re - 正则表达式库
 import re
 import time
 from pathlib import Path

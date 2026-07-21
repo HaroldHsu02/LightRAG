@@ -1,24 +1,66 @@
+"""
+qdrant_impl.py - Qdrant 向量数据库存储实现
+
+【文件作用】
+本文件实现了基于 Qdrant 的向量存储后端。
+Qdrant 是一个高性能的开源向量搜索引擎。
+
+【什么是 Qdrant？】
+Qdrant 是用 Rust 编写的向量数据库，提供：
+- 快速的向量相似度搜索
+- 丰富的过滤条件（payload 过滤）
+- 支持分布式部署
+
+【在 LightRAG 中的作用】
+- QdrantVectorDBStorage: 存储实体/关系/文本块的嵌入向量
+- 通过 payload 实现工作空间隔离（而非 collection 前缀）
+- 支持批量写入和延迟嵌入
+
+【核心特性】
+1. 批量写入优化（缓冲 + 批量刷新）
+2. 工作空间通过 payload 分区
+3. 支持数据迁移（从旧版 collection 迁移）
+4. 自动创建 collection 和索引
+"""
+
+# 导入 asyncio - Python 异步编程核心库
 import asyncio
+# 导入 configparser - 配置文件解析器
 import configparser
+# 导入 hashlib - 哈希算法库（生成唯一 ID）
 import hashlib
+# 导入 json - JSON 数据解析和生成
 import json
+# 导入 os - 操作系统接口（读取环境变量）
 import os
+# 导入 uuid - 生成唯一标识符
 import uuid
+# 导入 dataclass 装饰器
 from dataclasses import dataclass
+# 导入类型提示工具
 from typing import Any, List, final
 
+# 导入 numpy - 数值计算库（向量操作）
 import numpy as np
+# 导入 pipmaster - 自动安装缺失依赖
 import pipmaster as pm
 
+# 导入向量存储抽象基类
 from ..base import BaseVectorStorage
+# 导入查询优先级常量
 from ..constants import DEFAULT_QUERY_PRIORITY
+# 导入数据迁移错误异常
 from ..exceptions import DataMigrationError
+# 导入共享存储工具（数据初始化锁和命名空间锁）
 from ..kg.shared_storage import get_data_init_lock, get_namespace_lock
+# 导入工具函数
 from ..utils import _cooperative_yield, compute_mdhash_id, logger, validate_workspace
 
+# 自动安装 qdrant-client（如果尚未安装）
 if not pm.is_installed("qdrant-client"):
     pm.install("qdrant-client")
 
+# 导入 Qdrant 客户端和模型定义
 from qdrant_client import QdrantClient, models  # type: ignore
 
 

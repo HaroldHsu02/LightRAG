@@ -309,7 +309,9 @@ See `env.example` for comprehensive template.
 ## Code Style
 
 ### Language
-Comments, backend code, and log messages in English. Frontend uses i18next for multi-language support.
+ Backend code and log messages in English.
+ Comments in Simplfied Chinese.  
+ Frontend uses i18next for multi-language support.
 
 ### Python
 - Follow PEP 8 with 4-space indentation

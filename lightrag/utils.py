@@ -1,61 +1,86 @@
-from __future__ import annotations
-import weakref
+"""LightRAG 工具函数集 —— 全局通用的辅助功能
 
-import sys
+【文件作用】
+本文件包含了 LightRAG 全局使用的工具函数和类：
+- 日志配置（logger）
+- Token 计数（tiktoken 集成）
+- 嵌入函数包装器（EmbeddingFunc）
+- JSON 解析和清理
+- 异步工具（信号量、队列）
+- 文本处理（清理、分割）
+- 哈希计算（MD5）
 
-import asyncio
-import bisect
-import html
-import csv
-import inspect
-import json
-import logging
-import logging.handlers
-import os
-import re
-import time
-import uuid
-import warnings
-from dataclasses import dataclass
-from datetime import datetime
-from functools import wraps
-from hashlib import md5
-from pathlib import Path
+【为什么需要工具文件？】
+将通用功能集中在一个文件中，避免代码重复。
+其他模块都可以 `from lightrag.utils import xxx` 来使用这些功能。
+"""
+
+# ==================== 导入依赖 ====================
+from __future__ import annotations  # 支持新式类型注解
+import weakref  # 弱引用（不阻止对象被回收）
+
+import sys       # 系统相关
+
+import asyncio   # 异步编程
+import bisect    # 二分查找（有序插入）
+import html      # HTML 转义/反转义
+import csv       # CSV 文件处理
+import inspect   # 反射（检查函数签名等）
+import json      # JSON 序列化/反序列化
+import logging   # 日志模块
+import logging.handlers  # 日志处理器（文件轮转等）
+import os        # 操作系统接口
+import re        # 正则表达式
+import time      # 时间相关
+import uuid      # 唯一标识符生成
+import warnings  # 警告模块
+from dataclasses import dataclass  # 数据类
+from datetime import datetime      # 日期时间
+from functools import wraps        # 装饰器工具
+from hashlib import md5            # MD5 哈希
+from pathlib import Path           # 跨平台路径
 from typing import (
-    Any,
-    Protocol,
-    Callable,
-    TYPE_CHECKING,
-    List,
-    Optional,
-    Iterable,
-    Sequence,
-    Collection,
+    Any,           # 任意类型
+    Protocol,      # 协议（结构化子类型）
+    Callable,      # 可调用类型
+    TYPE_CHECKING, # 类型检查标志
+    List,          # 列表
+    Optional,      # 可选
+    Iterable,      # 可迭代
+    Sequence,      # 序列
+    Collection,    # 集合
 )
-import numpy as np
-from dotenv import load_dotenv
+import numpy as np  # 数值计算（向量操作）
+from dotenv import load_dotenv  # 环境变量
 
+# 常量导入
 from lightrag.constants import (
-    DEFAULT_LOG_MAX_BYTES,
-    DEFAULT_LOG_BACKUP_COUNT,
-    DEFAULT_LOG_FILENAME,
-    GRAPH_FIELD_SEP,
-    DEFAULT_MAX_TOTAL_TOKENS,
-    DEFAULT_PROCESSING_PRIORITY,
-    DEFAULT_SOURCE_IDS_LIMIT_METHOD,
-    VALID_SOURCE_IDS_LIMIT_METHODS,
-    SOURCE_IDS_LIMIT_METHOD_FIFO,
-    PARSED_DIR_NAME,
-    DEFAULT_GLOBAL_SLOT_POLL_MIN,
-    DEFAULT_GLOBAL_SLOT_POLL_DEFERRED_MAX,
-    DEFAULT_GLOBAL_SLOT_DRAIN_LIMIT,
-    DEFAULT_ZOMBIE_COMPACT_THRESHOLD,
-    DEFAULT_COMPACT_BATCH_LIMIT,
-    DEFAULT_QUEUE_STATS_MIN_PUBLISH_INTERVAL,
+    DEFAULT_LOG_MAX_BYTES,           # 日志文件最大字节
+    DEFAULT_LOG_BACKUP_COUNT,        # 日志备份数
+    DEFAULT_LOG_FILENAME,            # 日志文件名
+    GRAPH_FIELD_SEP,                 # 图字段分隔符
+    DEFAULT_MAX_TOTAL_TOKENS,        # 默认最大 Token
+    DEFAULT_PROCESSING_PRIORITY,     # 默认处理优先级
+    DEFAULT_SOURCE_IDS_LIMIT_METHOD, # 默认源 ID 限制方法
+    VALID_SOURCE_IDS_LIMIT_METHODS,  # 有效的源 ID 限制方法
+    SOURCE_IDS_LIMIT_METHOD_FIFO,    # FIFO 限制方法
+    PARSED_DIR_NAME,                 # 解析目录名
+    DEFAULT_GLOBAL_SLOT_POLL_MIN,    # 全局槽位轮询最小值
+    DEFAULT_GLOBAL_SLOT_POLL_DEFERRED_MAX,  # 延迟最大值
+    DEFAULT_GLOBAL_SLOT_DRAIN_LIMIT, # 排空限制
+    DEFAULT_ZOMBIE_COMPACT_THRESHOLD, # 僵尸压缩阈值
+    DEFAULT_COMPACT_BATCH_LIMIT,     # 压缩批次限制
+    DEFAULT_QUEUE_STATS_MIN_PUBLISH_INTERVAL,  # 队列统计发布间隔
 )
 
-# Precompile regex pattern for JSON sanitization (module-level, compiled once)
+# ==================== 预编译正则表达式 ====================
+# 【为什么要预编译？】
+# 正则表达式编译一次后可以重复使用，比每次重新编译更快。
+# 这两个模式用于清理 JSON 中的非法字符。
+
+# 匹配 Unicode 代理对字符（无效的 Unicode）
 _SURROGATE_PATTERN = re.compile(r"[\uD800-\uDFFF\uFFFE\uFFFF]")
+# 匹配控制字符（除了 \t\n\r 之外的不可见字符）
 _CONTROL_CHAR_PATTERN_ALL = re.compile(r"[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]")
 
 

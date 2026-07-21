@@ -1,89 +1,122 @@
-"""
-Configs for the LightRAG API.
+"""LightRAG API 配置模块
+
+【文件作用】
+本模块包含 LightRAG API 服务器的所有配置选项：
+- 命令行参数解析
+- 环境变量读取
+- 默认值设置
+- LLM/嵌入绑定配置
+- 存储后端配置
+
+【配置优先级】
+命令行参数 > 环境变量 > 默认值
 """
 
-import os
-import re
-import argparse
-import logging
-from dotenv import load_dotenv
-from lightrag import ROLES
-from lightrag.utils import get_env_value, logger
+# ==================== 导入依赖 ====================
+import os           # 操作系统接口（环境变量）
+import re           # 正则表达式
+import argparse     # 命令行参数解析
+import logging      # 日志模块
+from dotenv import load_dotenv  # 环境变量加载
+from lightrag import ROLES      # LLM 角色定义
+from lightrag.utils import get_env_value, logger  # 工具函数
+# LLM 绑定选项（不同提供商的配置）
 from lightrag.llm.binding_options import (
-    BedrockLLMOptions,
-    GeminiEmbeddingOptions,
-    GeminiLLMOptions,
-    OllamaEmbeddingOptions,
-    OllamaLLMOptions,
-    OpenAILLMOptions,
+    BedrockLLMOptions,       # AWS Bedrock 配置
+    GeminiEmbeddingOptions,  # Gemini 嵌入配置
+    GeminiLLMOptions,        # Gemini LLM 配置
+    OllamaEmbeddingOptions,  # Ollama 嵌入配置
+    OllamaLLMOptions,        # Ollama LLM 配置
+    OpenAILLMOptions,        # OpenAI LLM 配置
 )
-from lightrag.base import OllamaServerInfos
+from lightrag.base import OllamaServerInfos  # Ollama 服务器信息
 import sys
 
+# 默认常量（从 constants 模块导入）
 from lightrag.constants import (
-    DEFAULT_WOKERS,
-    DEFAULT_TIMEOUT,
-    DEFAULT_TOP_K,
-    DEFAULT_CHUNK_TOP_K,
-    DEFAULT_MAX_ENTITY_TOKENS,
-    DEFAULT_MAX_RELATION_TOKENS,
-    DEFAULT_MAX_TOTAL_TOKENS,
-    DEFAULT_COSINE_THRESHOLD,
-    DEFAULT_RELATED_CHUNK_NUMBER,
-    DEFAULT_MIN_RERANK_SCORE,
-    DEFAULT_FORCE_LLM_SUMMARY_ON_MERGE,
-    DEFAULT_MAX_ASYNC,
-    DEFAULT_MAX_PARALLEL_INSERT,
-    DEFAULT_SUMMARY_MAX_TOKENS,
-    DEFAULT_SUMMARY_LENGTH_RECOMMENDED,
-    DEFAULT_SUMMARY_CONTEXT_SIZE,
-    DEFAULT_SUMMARY_LANGUAGE,
-    DEFAULT_EMBEDDING_FUNC_MAX_ASYNC,
-    DEFAULT_EMBEDDING_BATCH_NUM,
-    DEFAULT_OLLAMA_MODEL_NAME,
-    DEFAULT_OLLAMA_MODEL_TAG,
-    DEFAULT_RERANK_BINDING,
-    DEFAULT_LLM_TIMEOUT,
-    DEFAULT_EMBEDDING_TIMEOUT,
-    DEFAULT_RERANK_TIMEOUT,
+    DEFAULT_WOKERS,                    # 默认工作器数量
+    DEFAULT_TIMEOUT,                   # 默认超时时间
+    DEFAULT_TOP_K,                     # 默认 Top-K 检索数量
+    DEFAULT_CHUNK_TOP_K,               # 默认文本块 Top-K
+    DEFAULT_MAX_ENTITY_TOKENS,         # 默认实体最大 Token 数
+    DEFAULT_MAX_RELATION_TOKENS,       # 默认关系最大 Token 数
+    DEFAULT_MAX_TOTAL_TOKENS,          # 默认总最大 Token 数
+    DEFAULT_COSINE_THRESHOLD,          # 默认余弦相似度阈值
+    DEFAULT_RELATED_CHUNK_NUMBER,      # 默认相关文本块数量
+    DEFAULT_MIN_RERANK_SCORE,          # 默认最小重排序分数
+    DEFAULT_FORCE_LLM_SUMMARY_ON_MERGE,  # 默认强制 LLM 摘要合并
+    DEFAULT_MAX_ASYNC,                 # 默认最大异步数
+    DEFAULT_MAX_PARALLEL_INSERT,       # 默认最大并行插入数
+    DEFAULT_SUMMARY_MAX_TOKENS,        # 默认摘要最大 Token 数
+    DEFAULT_SUMMARY_LENGTH_RECOMMENDED,  # 默认推荐摘要长度
+    DEFAULT_SUMMARY_CONTEXT_SIZE,      # 默认摘要上下文大小
+    DEFAULT_SUMMARY_LANGUAGE,          # 默认摘要语言
+    DEFAULT_EMBEDDING_FUNC_MAX_ASYNC,  # 默认嵌入函数最大异步数
+    DEFAULT_EMBEDDING_BATCH_NUM,       # 默认嵌入批次数量
+    DEFAULT_OLLAMA_MODEL_NAME,         # 默认 Ollama 模型名称
+    DEFAULT_OLLAMA_MODEL_TAG,          # 默认 Ollama 模型标签
+    DEFAULT_RERANK_BINDING,            # 默认重排序绑定
+    DEFAULT_LLM_TIMEOUT,               # 默认 LLM 超时
+    DEFAULT_EMBEDDING_TIMEOUT,         # 默认嵌入超时
+    DEFAULT_RERANK_TIMEOUT,            # 默认重排序超时
 )
 
-# use the .env that is inside the current folder
-# allows to use different .env file for each lightrag instance
-# the OS environment variables take precedence over the .env file
+# 加载 .env 环境变量文件（当前目录）
+# 允许每个 LightRAG 实例使用不同的 .env 文件
+# 操作系统环境变量优先于 .env 文件
 load_dotenv(dotenv_path=".env", override=False)
 
 
+# ==================== 全局配置 ====================
+# Ollama 服务器信息（用于 Ollama 兼容 API）
 ollama_server_infos = OllamaServerInfos()
+# 默认 JWT 密钥（生产环境应更改）
 DEFAULT_TOKEN_SECRET = "lightrag-jwt-default-secret-key!"
+# 无前缀哨兵值（用于禁用前缀）
 NO_PREFIX_SENTINEL = "NO_PREFIX"
+# 支持非对称嵌入的提供商（原生支持查询/文档前缀）
 PROVIDER_ASYMMETRIC_EMBEDDING_BINDINGS = {"gemini", "jina", "voyageai"}
+# 需要前缀的非对称嵌入绑定
 PREFIX_ASYMMETRIC_EMBEDDING_BINDINGS = {"azure_openai", "ollama", "openai"}
 
 
 class DefaultRAGStorageConfig:
-    KV_STORAGE = "JsonKVStorage"
-    VECTOR_STORAGE = "NanoVectorDBStorage"
-    GRAPH_STORAGE = "NetworkXStorage"
-    DOC_STATUS_STORAGE = "JsonDocStatusStorage"
+    """默认 RAG 存储配置
+
+    【存储后端】
+    - KV_STORAGE: 键值存储（LLM 缓存、文本块、文档信息）
+    - VECTOR_STORAGE: 向量存储（实体/关系/文本块嵌入）
+    - GRAPH_STORAGE: 图存储（实体-关系图结构）
+    - DOC_STATUS_STORAGE: 文档状态存储（处理状态跟踪）
+    """
+    KV_STORAGE = "JsonKVStorage"           # JSON 文件键值存储
+    VECTOR_STORAGE = "NanoVectorDBStorage" # 轻量级向量数据库
+    GRAPH_STORAGE = "NetworkXStorage"      # NetworkX 图存储
+    DOC_STATUS_STORAGE = "JsonDocStatusStorage"  # JSON 文档状态存储
 
 
 def get_default_host(binding_type: str) -> str:
+    """获取指定绑定类型的默认主机地址
+
+    参数:
+        binding_type: 绑定类型（ollama/openai/azure_openai/bedrock/gemini/lollms）
+
+    返回:
+        str: 默认主机地址
+    """
     default_hosts = {
         "ollama": os.getenv("LLM_BINDING_HOST", "http://localhost:11434"),
         "lollms": os.getenv("LLM_BINDING_HOST", "http://localhost:9600"),
         "azure_openai": os.getenv("AZURE_OPENAI_ENDPOINT", "https://api.openai.com/v1"),
         "openai": os.getenv("LLM_BINDING_HOST", "https://api.openai.com/v1"),
-        # Let boto3 select the regional Bedrock endpoint unless the user
-        # explicitly overrides LLM_BINDING_HOST / EMBEDDING_BINDING_HOST.
+        # Bedrock：让 boto3 选择区域端点（除非用户显式覆盖）
         "bedrock": os.getenv("LLM_BINDING_HOST", "DEFAULT_BEDROCK_ENDPOINT"),
-        # Let google-genai pick the correct default endpoint/version unless the
-        # user explicitly overrides LLM_BINDING_HOST / EMBEDDING_BINDING_HOST.
+        # Gemini：让 google-genai 选择正确的默认端点
         "gemini": os.getenv("LLM_BINDING_HOST", "DEFAULT_GEMINI_ENDPOINT"),
     }
     return default_hosts.get(
         binding_type, os.getenv("LLM_BINDING_HOST", "http://localhost:11434")
-    )  # fallback to ollama if unknown
+    )  # 未知类型回退到 ollama
 
 
 def resolve_asymmetric_embedding_opt_in(

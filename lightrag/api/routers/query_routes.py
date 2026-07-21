@@ -1,78 +1,129 @@
 """
-This module contains all query-related routes for the LightRAG API.
+query_routes.py - LightRAG API 查询路由模块
+
+【文件作用】
+本文件包含所有与查询相关的 API 路由：
+- POST /query - 执行 RAG 查询（核心接口）
+- POST /query/stream - 流式查询（逐字返回）
+
+【查询模式】
+- local: 局部查询 - 专注于特定实体的上下文
+- global: 全局查询 - 基于社区/摘要的广泛知识检索
+- hybrid: 混合查询 - 结合 local 和 global
+- naive: 纯向量搜索 - 不使用知识图谱
+- mix: 混合模式 - 整合 KG 和向量检索（推荐配合重排序使用）
+- bypass: 旁路模式 - 直接调用 LLM，不使用检索
+
+【数据流】
+1. 用户发送问题 + 查询参数
+2. 服务器提取关键词
+3. 根据模式检索相关实体/关系/文本块
+4. 将检索结果作为上下文发送给 LLM
+5. LLM 生成答案返回给用户
 """
 
+# 导入 json - 用于解析和生成 JSON 数据
 import json
+# 导入类型提示工具
 from typing import Any, Dict, List, Literal, Optional
+# 导入 FastAPI 组件：
+# - APIRouter: 路由分组器（将相关路由组织在一起）
+# - Depends: 依赖注入（用于认证等）
+# - HTTPException: HTTP 异常（返回错误响应）
 from fastapi import APIRouter, Depends, HTTPException
+# 导入查询参数数据类
 from lightrag.base import QueryParam
+# 导入认证依赖函数
 from lightrag.api.utils_api import get_combined_auth_dependency
+# 导入日志记录器
 from lightrag.utils import logger
+# 导入 Pydantic 组件（用于请求体验证）
 from pydantic import BaseModel, Field, field_validator
 
 
+# ==================== 查询请求数据模型 ====================
+
 class QueryRequest(BaseModel):
+    """RAG 查询请求体
+
+    【什么是 Pydantic BaseModel？】
+    Pydantic 会自动验证请求数据的类型和约束，
+    如果数据不合法，自动返回 422 错误。
+    """
+
+    # 查询文本（最少 3 个字符）
     query: str = Field(
         min_length=3,
         description="The query text",
     )
 
+    # 查询模式（默认 "mix"）
     mode: Literal["local", "global", "hybrid", "naive", "mix", "bypass"] = Field(
         default="mix",
         description="Query mode",
     )
 
+    # 是否只返回检索上下文（不生成回答）
     only_need_context: Optional[bool] = Field(
         default=None,
         description="If True, only returns the retrieved context without generating a response.",
     )
 
+    # 是否只返回生成的提示词（不调用 LLM）
     only_need_prompt: Optional[bool] = Field(
         default=None,
         description="If True, only returns the generated prompt without producing a response.",
     )
 
+    # 响应格式（如 "多段落"、"单段落"、"要点列表"）
     response_type: Optional[str] = Field(
         min_length=1,
         default=None,
         description="Defines the response format. Examples: 'Multiple Paragraphs', 'Single Paragraph', 'Bullet Points'.",
     )
 
+    # 检索的 top_k 数量（local 模式为实体数，global 模式为关系数）
     top_k: Optional[int] = Field(
         ge=1,
         default=None,
         description="Number of top items to retrieve. Represents entities in 'local' mode and relationships in 'global' mode.",
     )
 
+    # 文本块检索数量
     chunk_top_k: Optional[int] = Field(
         ge=1,
         default=None,
         description="Number of text chunks to retrieve initially from vector search and keep after reranking.",
     )
 
+    # 实体上下文最大 token 数
     max_entity_tokens: Optional[int] = Field(
         default=None,
         description="Maximum number of tokens allocated for entity context in unified token control system.",
         ge=1,
     )
 
+    # 关系上下文最大 token 数
     max_relation_tokens: Optional[int] = Field(
         default=None,
         description="Maximum number of tokens allocated for relationship context in unified token control system.",
         ge=1,
     )
 
+    # 总上下文最大 token 数（实体 + 关系 + 文本块 + 系统提示）
     max_total_tokens: Optional[int] = Field(
         default=None,
         description="Maximum total tokens budget for the entire query context (entities + relations + chunks + system prompt).",
         ge=1,
     )
 
+    # 高层关键词（用于检索优先级，留空则由 LLM 自动生成）
     hl_keywords: list[str] = Field(
         default_factory=list,
         description="List of high-level keywords to prioritize in retrieval. Leave empty to use the LLM to generate the keywords.",
     )
 
+    # 低层关键词（用于细化检索焦点，留空则由 LLM 自动生成）
     ll_keywords: list[str] = Field(
         default_factory=list,
         description="List of low-level keywords to refine retrieval focus. Leave empty to use the LLM to generate the keywords.",

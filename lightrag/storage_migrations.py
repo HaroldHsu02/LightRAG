@@ -1,17 +1,30 @@
-"""Storage data migration helpers for :class:`LightRAG`.
+"""
+storage_migrations.py - 存储数据迁移工具
 
-Mixed into LightRAG and runs once at startup (``initialize_storages`` →
-``check_and_migrate_data``) to upgrade legacy data layouts:
+【文件作用】
+本文件提供 LightRAG 的数据迁移功能。
+当 LightRAG 升级后数据格式发生变化时，
+迁移工具会自动将旧数据转换为新格式。
 
-- Backfill ``full_entities`` / ``full_relations`` from the graph + doc_status
-  history when those KV stores are empty (entity-relation migration).
-- Rebuild ``entity_chunks`` / ``relation_chunks`` indexes by walking nodes/
-  edges in the graph storage when they are empty
-  (chunk-tracking migration).
+【迁移时机】
+混入到 LightRAG 类中，在启动时运行一次：
+initialize_storages() → check_and_migrate_data()
+
+【迁移内容】
+1. 实体-关系迁移：当 full_entities/full_relations KV 存储为空时，
+   从图存储 + doc_status 历史中回填数据。
+2. 文本块跟踪迁移：当 entity_chunks/relation_chunks 索引为空时，
+   遍历图存储中的节点/边重建索引。
+
+【什么是数据迁移？】
+数据迁移就像搬家：把旧房子里的东西（旧格式数据）
+整理打包后搬到新房子（新格式）里。
 """
 
+# 启用延迟注解求值
 from __future__ import annotations
 
+# 导入文档状态数据类
 from lightrag.base import DocStatus
 from lightrag.constants import GRAPH_FIELD_SEP
 from lightrag.kg.shared_storage import get_data_init_lock

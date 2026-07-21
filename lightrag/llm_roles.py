@@ -1,22 +1,47 @@
-"""LLM role registry, configuration types, and runtime mixin.
+"""
+llm_roles.py - LLM 角色注册表、配置类型和运行时 Mixin
 
-LightRAG can route different stages of work (entity extraction, keyword
-extraction, query, vlm) to distinct LLM bindings. This module owns the
-static role registry (:data:`ROLES`), the per-role configuration
-(:class:`RoleLLMConfig`), and the :class:`_RoleLLMMixin` that drives the
-runtime: builder registration, wrapper rebuilding, hot config updates,
-queue cleanup, and queue-status reporting.
+【文件作用】
+LightRAG 可以将不同阶段的工作路由到不同的 LLM 绑定：
+- extract: 实体/关系提取（文档摄入时）
+- keyword: 关键词提取（查询时）
+- query: 查询回答（用户提问时）
+- vlm: 视觉语言模型（多模态分析）
+- summary: 描述摘要生成
+
+本模块拥有：
+- ROLES: 静态角色注册表（定义所有可用角色）
+- RoleLLMConfig: 每个角色的配置数据类
+- _RoleLLMMixin: 运行时 Mixin（构建器注册、包装器重建、热配置更新等）
+
+【什么是角色（Role）？】
+角色允许你为不同任务使用不同的 LLM：
+- 提取用便宜快速的模型（如 GPT-4o-mini）
+- 查询用更强大的模型（如 GPT-4o）
+这样可以平衡成本和质量。
+
+【什么是 Mixin？】
+Mixin 是一种"混入类"，通过多重继承将功能添加到主类中。
+_RoleLLMMixin 被混入到 LightRAG 类，提供角色 LLM 管理功能。
 """
 
+# 启用延迟注解求值
 from __future__ import annotations
 
+# 导入 asyncio - Python 异步编程核心库
 import asyncio
+# 导入 inspect - 用于检查函数签名
 import inspect
+# 导入 deepcopy - 创建对象的深度副本
 from copy import deepcopy
+# 导入 dataclass 相关工具
 from dataclasses import dataclass, field
+# 导入 partial - 偏函数（预填充参数）
 from functools import partial
+# 导入类型提示工具
 from typing import Any, Callable, Mapping
 
+# 导入工具函数
 from lightrag.utils import (
     get_env_value,
     logger,

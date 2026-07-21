@@ -1,121 +1,157 @@
-import os
-import logging
-from typing import Any, final, Union
-from dataclasses import dataclass
-import pipmaster as pm
-import configparser
-from contextlib import asynccontextmanager
-import threading
+"""
+redis_impl.py - Redis 存储后端实现
 
+【文件作用】
+本文件实现了使用 Redis 作为 LightRAG 存储后端的功能。
+Redis 是一个高性能的内存数据库，常用于缓存和快速数据存取。
+
+本文件提供两种存储实现：
+1. RedisKVStorage - 键值存储（存储 LLM 缓存、文本块、文档信息）
+2. RedisDocStatusStorage - 文档状态存储（跟踪文档处理进度）
+
+【什么是 Redis？】
+Redis 是一个开源的内存数据结构存储系统，
+支持字符串、哈希、列表、集合等多种数据类型。
+特点是读写速度极快（数据存在内存中），
+适合需要频繁访问的缓存场景。
+
+【在 LightRAG 中的作用】
+- KV 存储：缓存 LLM 的回复，避免重复调用大模型
+- 文档状态：记录每个文档的处理进度（待处理/解析中/完成/失败）
+"""
+import os  # 操作系统接口（读取环境变量）
+import logging  # 日志模块
+from typing import Any, final, Union  # 类型提示
+from dataclasses import dataclass  # 数据类装饰器
+import pipmaster as pm  # 自动安装依赖的工具
+import configparser  # 配置文件解析器
+from contextlib import asynccontextmanager  # 异步上下文管理器
+import threading  # 线程锁（用于连接池的线程安全）
+
+# 自动安装 redis 依赖（如果未安装）
 if not pm.is_installed("redis"):
     pm.install("redis")
 
-# aioredis is a depricated library, replaced with redis
+# 导入 Redis 异步客户端（aioredis 已废弃，现在用 redis.asyncio）
 from redis.asyncio import Redis, ConnectionPool  # type: ignore
 from redis.exceptions import RedisError, ConnectionError, TimeoutError  # type: ignore
+# 导入 LightRAG 工具函数
 from lightrag.utils import (
-    logger,
-    get_pinyin_sort_key,
-    _cooperative_yield,
-    validate_workspace,
+    logger,  # 日志记录器
+    get_pinyin_sort_key,  # 拼音排序键
+    _cooperative_yield,  # 协作式让出（异步调度）
+    validate_workspace,  # 工作空间名称验证
 )
 
+# 导入 LightRAG 基类和类型
 from lightrag.base import (
-    BaseKVStorage,
-    DocStatusStorage,
-    DocStatus,
-    DocProcessingStatus,
+    BaseKVStorage,  # 键值存储基类
+    DocStatusStorage,  # 文档状态存储基类
+    DocStatus,  # 文档状态枚举
+    DocProcessingStatus,  # 文档处理状态数据类
 )
-from ..kg.shared_storage import get_data_init_lock
-import json
+from ..kg.shared_storage import get_data_init_lock  # 数据初始化锁
+import json  # JSON 序列化/反序列化
 
-# Import tenacity for retry logic
+# 导入 tenacity 重试库（网络操作失败时自动重试）
 from tenacity import (
-    retry,
-    stop_after_attempt,
-    wait_exponential,
-    retry_if_exception_type,
-    before_sleep_log,
+    retry,  # 重试装饰器
+    stop_after_attempt,  # 停止条件：最大尝试次数
+    wait_exponential,  # 等待策略：指数退避
+    retry_if_exception_type,  # 重试条件：指定异常类型
+    before_sleep_log,  # 重试前记录日志
 )
 
+# 读取配置文件（config.ini）
 config = configparser.ConfigParser()
 config.read("config.ini", "utf-8")
 
-# Constants for Redis connection pool with environment variable support
-MAX_CONNECTIONS = int(os.getenv("REDIS_MAX_CONNECTIONS", "200"))
-SOCKET_TIMEOUT = float(os.getenv("REDIS_SOCKET_TIMEOUT", "30.0"))
-SOCKET_CONNECT_TIMEOUT = float(os.getenv("REDIS_CONNECT_TIMEOUT", "10.0"))
-RETRY_ATTEMPTS = int(os.getenv("REDIS_RETRY_ATTEMPTS", "3"))
+# ==================== Redis 连接池配置常量 ====================
+# 通过环境变量配置，提供合理的默认值
+MAX_CONNECTIONS = int(os.getenv("REDIS_MAX_CONNECTIONS", "200"))  # 最大连接数
+SOCKET_TIMEOUT = float(os.getenv("REDIS_SOCKET_TIMEOUT", "30.0"))  # 读写超时（秒）
+SOCKET_CONNECT_TIMEOUT = float(os.getenv("REDIS_CONNECT_TIMEOUT", "10.0"))  # 连接超时（秒）
+RETRY_ATTEMPTS = int(os.getenv("REDIS_RETRY_ATTEMPTS", "3"))  # 重试次数
 
-# Tenacity retry decorator for Redis operations
+# Redis 操作的重试装饰器
+# 【什么是装饰器？】装饰器是 Python 的语法糖，用 @ 符号放在函数前面，
+# 给函数添加额外功能（这里是自动重试）
+# 【什么是指数退避？】每次重试等待时间翻倍（1s→2s→4s→8s），避免频繁重试
 redis_retry = retry(
-    stop=stop_after_attempt(RETRY_ATTEMPTS),
-    wait=wait_exponential(multiplier=1, min=1, max=8),
-    retry=(
-        retry_if_exception_type(ConnectionError)
-        | retry_if_exception_type(TimeoutError)
-        | retry_if_exception_type(RedisError)
+    stop=stop_after_attempt(RETRY_ATTEMPTS),  # 最多重试 N 次
+    wait=wait_exponential(multiplier=1, min=1, max=8),  # 等待 1~8 秒（指数增长）
+    retry=(  # 只对以下异常类型重试
+        retry_if_exception_type(ConnectionError)  # 连接错误
+        | retry_if_exception_type(TimeoutError)  # 超时错误
+        | retry_if_exception_type(RedisError)  # Redis 一般错误
     ),
-    before_sleep=before_sleep_log(logger, logging.WARNING),
+    before_sleep=before_sleep_log(logger, logging.WARNING),  # 重试前记录警告日志
 )
 
 
+# ==================== Redis 连接池管理器 ====================
+# 【什么是连接池？】
+# 创建数据库连接很耗时，连接池预先创建一批连接并复用，
+# 避免每次操作都重新建立连接。
+# 这个管理器确保同一个 Redis URL 只创建一个连接池（共享复用）。
 class RedisConnectionManager:
-    """Shared Redis connection pool manager to avoid creating multiple pools for the same Redis URI"""
+    """共享 Redis 连接池管理器，避免为同一个 Redis URI 创建多个连接池"""
 
-    _pools = {}
-    _pool_refs = {}  # Track reference count for each pool
-    _lock = threading.Lock()
+    _pools = {}  # 存储所有连接池（URL → 连接池）
+    _pool_refs = {}  # 跟踪每个连接池的引用计数
+    _lock = threading.Lock()  # 线程锁（保证多线程安全）
 
-    @classmethod
+    @classmethod  # 类方法：属于类而非实例，用 cls 代替 self
     def get_pool(cls, redis_url: str) -> ConnectionPool:
-        """Get or create a connection pool for the given Redis URL"""
-        with cls._lock:
+        """获取或创建指定 Redis URL 的连接池"""
+        with cls._lock:  # 加锁保证线程安全
             if redis_url not in cls._pools:
+                # 首次访问该 URL：创建新连接池
                 cls._pools[redis_url] = ConnectionPool.from_url(
                     redis_url,
-                    max_connections=MAX_CONNECTIONS,
-                    decode_responses=True,
-                    socket_timeout=SOCKET_TIMEOUT,
-                    socket_connect_timeout=SOCKET_CONNECT_TIMEOUT,
+                    max_connections=MAX_CONNECTIONS,  # 最大连接数
+                    decode_responses=True,  # 自动解码响应为字符串
+                    socket_timeout=SOCKET_TIMEOUT,  # 读写超时
+                    socket_connect_timeout=SOCKET_CONNECT_TIMEOUT,  # 连接超时
                 )
-                cls._pool_refs[redis_url] = 0
+                cls._pool_refs[redis_url] = 0  # 初始化引用计数
                 logger.info(f"Created shared Redis connection pool for {redis_url}")
 
-            # Increment reference count
+            # 增加引用计数（表示又多了一个使用者）
             cls._pool_refs[redis_url] += 1
             logger.debug(
                 f"Redis pool {redis_url} reference count: {cls._pool_refs[redis_url]}"
             )
 
-        return cls._pools[redis_url]
+        return cls._pools[redis_url]  # 返回连接池
 
     @classmethod
     def release_pool(cls, redis_url: str):
-        """Release a reference to the connection pool"""
+        """释放连接池的一个引用（引用计数减 1）"""
         with cls._lock:
             if redis_url in cls._pool_refs:
-                cls._pool_refs[redis_url] -= 1
+                cls._pool_refs[redis_url] -= 1  # 引用计数减 1
                 logger.debug(
                     f"Redis pool {redis_url} reference count: {cls._pool_refs[redis_url]}"
                 )
 
-                # If no more references, close the pool
+                # 如果没有更多引用，关闭连接池（释放资源）
                 if cls._pool_refs[redis_url] <= 0:
                     try:
-                        cls._pools[redis_url].disconnect()
+                        cls._pools[redis_url].disconnect()  # 断开所有连接
                         logger.info(
                             f"Closed Redis connection pool for {redis_url} (no more references)"
                         )
                     except Exception as e:
                         logger.error(f"Error closing Redis pool for {redis_url}: {e}")
                     finally:
+                        # 无论如何都从字典中删除
                         del cls._pools[redis_url]
                         del cls._pool_refs[redis_url]
 
     @classmethod
     def close_all_pools(cls):
-        """Close all connection pools (for cleanup)"""
+        """关闭所有连接池（用于程序退出时的清理）"""
         with cls._lock:
             for url, pool in cls._pools.items():
                 try:
@@ -123,89 +159,96 @@ class RedisConnectionManager:
                     logger.info(f"Closed Redis connection pool for {url}")
                 except Exception as e:
                     logger.error(f"Error closing Redis pool for {url}: {e}")
-            cls._pools.clear()
-            cls._pool_refs.clear()
+            cls._pools.clear()  # 清空所有连接池
+            cls._pool_refs.clear()  # 清空所有引用计数
 
 
+# ==================== Redis 键值存储实现 ====================
+# 【什么是键值存储？】
+# 键值存储就像一个大字典：每个"键"(key)对应一个"值"(value)。
+# 在 LightRAG 中用于缓存 LLM 回复、存储文本块等。
+# @final 表示这个类不能被继承（是最终实现）
+# @dataclass 自动生成 __init__ 等样板代码
 @final
 @dataclass
 class RedisKVStorage(BaseKVStorage):
     def __post_init__(self):
-        validate_workspace(self.workspace)
-        # Check for REDIS_WORKSPACE environment variable first (higher priority)
-        # This allows administrators to force a specific workspace for all Redis storage instances
+        """初始化 Redis KV 存储（dataclass 创建后自动调用）"""
+        validate_workspace(self.workspace)  # 验证工作空间名称合法性
+        # 检查 REDIS_WORKSPACE 环境变量（优先级更高）
+        # 允许管理员强制指定所有 Redis 存储实例的工作空间
         redis_workspace = os.environ.get("REDIS_WORKSPACE")
         if redis_workspace and redis_workspace.strip():
-            # Use environment variable value, overriding the passed workspace parameter
+            # 使用环境变量值，覆盖传入的 workspace 参数
             effective_workspace = redis_workspace.strip()
             logger.info(
                 f"Using REDIS_WORKSPACE environment variable: '{effective_workspace}' (overriding '{self.workspace}/{self.namespace}')"
             )
         else:
-            # Use the workspace parameter passed during initialization
+            # 使用初始化时传入的 workspace 参数
             effective_workspace = self.workspace
             if effective_workspace:
                 logger.debug(
                     f"Using passed workspace parameter: '{effective_workspace}'"
                 )
 
-        # Build final_namespace with workspace prefix for data isolation
-        # Keep original namespace unchanged for type detection logic
+        # 构建最终命名空间（带工作空间前缀，用于数据隔离）
+        # 保持原始 namespace 不变（用于类型检测逻辑）
         if effective_workspace:
             self.final_namespace = f"{effective_workspace}_{self.namespace}"
             logger.debug(
                 f"Final namespace with workspace prefix: '{self.final_namespace}'"
             )
         else:
-            # When workspace is empty, final_namespace equals original namespace
+            # 工作空间为空时，final_namespace 等于原始 namespace
             self.final_namespace = self.namespace
             self.workspace = ""
             logger.debug(f"Final namespace (no workspace): '{self.final_namespace}'")
 
+        # 获取 Redis 连接地址（优先环境变量，其次配置文件，最后默认值）
         self._redis_url = os.environ.get(
             "REDIS_URI", config.get("redis", "uri", fallback="redis://localhost:6379")
         )
-        self._pool = None
-        self._redis = None
-        self._initialized = False
+        self._pool = None  # 连接池引用
+        self._redis = None  # Redis 客户端实例
+        self._initialized = False  # 是否已初始化
 
         try:
-            # Use shared connection pool
+            # 使用共享连接池（避免重复创建）
             self._pool = RedisConnectionManager.get_pool(self._redis_url)
-            self._redis = Redis(connection_pool=self._pool)
+            self._redis = Redis(connection_pool=self._pool)  # 创建 Redis 客户端
             logger.info(
                 f"[{self.workspace}] Initialized Redis KV storage for {self.namespace} using shared connection pool"
             )
         except Exception as e:
-            # Clean up on initialization failure
+            # 初始化失败时清理资源
             if self._redis_url:
                 RedisConnectionManager.release_pool(self._redis_url)
             logger.error(
                 f"[{self.workspace}] Failed to initialize Redis KV storage: {e}"
             )
-            raise
+            raise  # 重新抛出异常
 
     async def initialize(self):
-        """Initialize Redis connection and migrate legacy cache structure if needed"""
-        async with get_data_init_lock():
-            if self._initialized:
+        """初始化 Redis 连接，并在需要时迁移旧版缓存结构"""
+        async with get_data_init_lock():  # 加锁防止并发初始化
+            if self._initialized:  # 已初始化则跳过
                 return
 
-            # Test connection
+            # 测试连接是否正常
             try:
                 async with self._get_redis_connection() as redis:
-                    await redis.ping()
+                    await redis.ping()  # 发送 PING 命令测试连接
                     logger.info(
                         f"[{self.workspace}] Connected to Redis for namespace {self.namespace}"
                     )
-                    self._initialized = True
+                    self._initialized = True  # 标记为已初始化
             except Exception as e:
                 logger.error(f"[{self.workspace}] Failed to connect to Redis: {e}")
-                # Clean up on connection failure
-                await self.close()
+                await self.close()  # 连接失败时清理
                 raise
 
-            # Migrate legacy cache structure if this is a cache namespace
+            # 如果是缓存命名空间，迁移旧版缓存结构
             if self.namespace.endswith("_cache"):
                 try:
                     await self._migrate_legacy_cache_structure()
@@ -213,17 +256,17 @@ class RedisKVStorage(BaseKVStorage):
                     logger.error(
                         f"[{self.workspace}] Failed to migrate legacy cache structure: {e}"
                     )
-                    # Don't fail initialization for migration errors, just log them
+                    # 迁移失败不影响初始化，只记录日志
 
-    @asynccontextmanager
+    @asynccontextmanager  # 异步上下文管理器装饰器
     async def _get_redis_connection(self):
-        """Safe context manager for Redis operations."""
+        """安全的 Redis 操作上下文管理器（统一处理异常）"""
         if not self._redis:
             raise ConnectionError("Redis connection not initialized")
 
         try:
-            # Use the existing Redis instance with shared pool
-            yield self._redis
+            # 使用已有的 Redis 实例（共享连接池）
+            yield self._redis  # 将 Redis 实例交给调用者使用
         except ConnectionError as e:
             logger.error(
                 f"[{self.workspace}] Redis connection error in {self.namespace}: {e}"
@@ -261,49 +304,62 @@ class RedisKVStorage(BaseKVStorage):
                 f"[{self.workspace}] Released Redis connection pool reference for {self.namespace}"
             )
 
+    # ==================== CRUD 操作方法 ====================
+    # 【什么是 CRUD？】Create(创建)、Read(读取)、Update(更新)、Delete(删除)
+    # 这是数据存储的四种基本操作
+
     async def __aenter__(self):
-        """Support for async context manager."""
+        """支持异步上下文管理器（async with 语法）"""
         return self
 
     async def __aexit__(self, exc_type, exc_val, exc_tb):
-        """Ensure Redis resources are cleaned up when exiting context."""
+        """退出上下文时确保 Redis 资源被清理"""
         await self.close()
 
-    @redis_retry
+    @redis_retry  # 失败时自动重试
     async def get_by_id(self, id: str) -> dict[str, Any] | None:
+        """根据 ID 获取单条数据
+        参数: id - 数据的唯一标识符
+        返回: 数据字典，不存在则返回 None
+        """
         async with self._get_redis_connection() as redis:
             try:
+                # 从 Redis 获取数据（键格式：命名空间:ID）
                 data = await redis.get(f"{self.final_namespace}:{id}")
                 if data:
-                    result = json.loads(data)
-                    # Ensure time fields are present, provide default values for old data
+                    result = json.loads(data)  # JSON 字符串转为字典
+                    # 确保时间字段存在（旧数据可能没有）
                     result.setdefault("create_time", 0)
                     result.setdefault("update_time", 0)
                     return result
-                return None
+                return None  # 数据不存在
             except json.JSONDecodeError as e:
                 logger.error(f"[{self.workspace}] JSON decode error for id {id}: {e}")
                 raise
 
     @redis_retry
     async def get_by_ids(self, ids: list[str]) -> list[dict[str, Any]]:
+        """批量获取多条数据
+        参数: ids - ID 列表
+        返回: 数据字典列表（不存在的为 None）
+        """
         async with self._get_redis_connection() as redis:
             try:
+                # 使用管道（pipeline）批量执行，减少网络往返
                 pipe = redis.pipeline()
                 for id in ids:
                     pipe.get(f"{self.final_namespace}:{id}")
-                results = await pipe.execute()
+                results = await pipe.execute()  # 一次性执行所有命令
 
                 processed_results = []
                 for result in results:
                     if result:
                         data = json.loads(result)
-                        # Ensure time fields are present for all documents
                         data.setdefault("create_time", 0)
                         data.setdefault("update_time", 0)
                         processed_results.append(data)
                     else:
-                        processed_results.append(None)
+                        processed_results.append(None)  # 不存在的返回 None
 
                 return processed_results
             except json.JSONDecodeError as e:
@@ -311,55 +367,64 @@ class RedisKVStorage(BaseKVStorage):
                 raise
 
     async def filter_keys(self, keys: set[str]) -> set[str]:
+        """筛选出不存在的键（用于去重）
+        参数: keys - 要检查的键集合
+        返回: 不存在于 Redis 中的键集合
+        """
         async with self._get_redis_connection() as redis:
             pipe = redis.pipeline()
-            keys_list = list(keys)  # Convert set to list for indexing
+            keys_list = list(keys)  # 集合转为列表（便于索引）
             for key in keys_list:
-                pipe.exists(f"{self.final_namespace}:{key}")
+                pipe.exists(f"{self.final_namespace}:{key}")  # 检查键是否存在
             results = await pipe.execute()
 
+            # 找出已存在的键，然后用原集合减去已存在的 = 不存在的
             existing_ids = {keys_list[i] for i, exists in enumerate(results) if exists}
             return set(keys) - existing_ids
 
     @redis_retry
     async def upsert(self, data: dict[str, dict[str, Any]]) -> None:
-        if not data:
+        """插入或更新数据（upsert = update + insert）
+        参数: data - {ID: 数据字典} 的映射
+        【什么是 upsert？】如果数据已存在则更新，不存在则创建
+        """
+        if not data:  # 空数据直接返回
             return
 
         import time
 
-        current_time = int(time.time())  # Get current Unix timestamp
+        current_time = int(time.time())  # 获取当前 Unix 时间戳
 
         async with self._get_redis_connection() as redis:
             try:
-                # Check which keys already exist to determine create vs update
+                # 检查哪些键已存在（决定是创建还是更新）
                 pipe = redis.pipeline()
                 for i, k in enumerate(data.keys(), start=1):
                     pipe.exists(f"{self.final_namespace}:{k}")
-                    await _cooperative_yield(i)
+                    await _cooperative_yield(i)  # 协作式让出（避免阻塞事件循环）
                 exists_results = await pipe.execute()
 
-                # Add timestamps to data
+                # 为数据添加时间戳
                 for i, (k, v) in enumerate(data.items(), start=1):
-                    # For text_chunks namespace, ensure llm_cache_list field exists
+                    # 对于 text_chunks 命名空间，确保 llm_cache_list 字段存在
                     if self.namespace.endswith("text_chunks"):
                         if "llm_cache_list" not in v:
                             v["llm_cache_list"] = []
 
-                    # Add timestamps based on whether key exists
-                    if exists_results[i - 1]:  # Key exists, only update update_time
+                    # 根据键是否已存在设置时间戳
+                    if exists_results[i - 1]:  # 键已存在，只更新 update_time
                         v["update_time"] = current_time
-                    else:  # New key, set both create_time and update_time
+                    else:  # 新键，同时设置 create_time 和 update_time
                         v["create_time"] = current_time
                         v["update_time"] = current_time
 
-                    v["_id"] = k
+                    v["_id"] = k  # 将 ID 存入数据中
                     await _cooperative_yield(i)
 
-                # Store the data
+                # 存储数据（使用管道批量写入）
                 pipe = redis.pipeline()
                 for i, (k, v) in enumerate(data.items(), start=1):
-                    pipe.set(f"{self.final_namespace}:{k}", json.dumps(v))
+                    pipe.set(f"{self.final_namespace}:{k}", json.dumps(v))  # 字典转 JSON 字符串
                     await _cooperative_yield(i)
                 await pipe.execute()
 
@@ -368,7 +433,7 @@ class RedisKVStorage(BaseKVStorage):
                 raise
 
     async def index_done_callback(self) -> None:
-        # Redis handles persistence automatically
+        # Redis 自动处理持久化，无需额外操作
         pass
 
     async def is_empty(self) -> bool:
@@ -522,61 +587,63 @@ class RedisKVStorage(BaseKVStorage):
                 )
 
 
+# ==================== Redis 文档状态存储实现 ====================
+# 【什么是文档状态存储？】
+# 跟踪每个文档的处理进度：
+# PENDING(待处理) → PARSING(解析中) → PROCESSING(处理中) → PROCESSED(完成)
+# 或任何阶段失败 → FAILED
+# 前端界面通过读取这些状态显示文档处理进度
 @final
 @dataclass
 class RedisDocStatusStorage(DocStatusStorage):
-    """Redis implementation of document status storage"""
+    """文档状态存储的 Redis 实现"""
 
     def __post_init__(self):
-        validate_workspace(self.workspace)
-        # Check for REDIS_WORKSPACE environment variable first (higher priority)
-        # This allows administrators to force a specific workspace for all Redis storage instances
+        """初始化 Redis 文档状态存储"""
+        validate_workspace(self.workspace)  # 验证工作空间名称
+        # 检查 REDIS_WORKSPACE 环境变量（优先级更高）
         redis_workspace = os.environ.get("REDIS_WORKSPACE")
         if redis_workspace and redis_workspace.strip():
-            # Use environment variable value, overriding the passed workspace parameter
             effective_workspace = redis_workspace.strip()
             logger.info(
                 f"Using REDIS_WORKSPACE environment variable: '{effective_workspace}' (overriding '{self.workspace}/{self.namespace}')"
             )
         else:
-            # Use the workspace parameter passed during initialization
             effective_workspace = self.workspace
             if effective_workspace:
                 logger.debug(
                     f"Using passed workspace parameter: '{effective_workspace}'"
                 )
 
-        # Build final_namespace with workspace prefix for data isolation
-        # Keep original namespace unchanged for type detection logic
+        # 构建最终命名空间（带工作空间前缀，用于数据隔离）
         if effective_workspace:
             self.final_namespace = f"{effective_workspace}_{self.namespace}"
             logger.debug(
                 f"[{self.workspace}] Final namespace with workspace prefix: '{self.namespace}'"
             )
         else:
-            # When workspace is empty, final_namespace equals original namespace
             self.final_namespace = self.namespace
             self.workspace = "_"
             logger.debug(
                 f"[{self.workspace}] Final namespace (no workspace): '{self.namespace}'"
             )
 
+        # 获取 Redis 连接地址
         self._redis_url = os.environ.get(
             "REDIS_URI", config.get("redis", "uri", fallback="redis://localhost:6379")
         )
-        self._pool = None
-        self._redis = None
-        self._initialized = False
+        self._pool = None  # 连接池
+        self._redis = None  # Redis 客户端
+        self._initialized = False  # 初始化标志
 
         try:
-            # Use shared connection pool
+            # 使用共享连接池
             self._pool = RedisConnectionManager.get_pool(self._redis_url)
             self._redis = Redis(connection_pool=self._pool)
             logger.info(
                 f"[{self.workspace}] Initialized Redis doc status storage for {self.namespace} using shared connection pool"
             )
         except Exception as e:
-            # Clean up on initialization failure
             if self._redis_url:
                 RedisConnectionManager.release_pool(self._redis_url)
             logger.error(
@@ -585,14 +652,14 @@ class RedisDocStatusStorage(DocStatusStorage):
             raise
 
     async def initialize(self):
-        """Initialize Redis connection"""
-        async with get_data_init_lock():
+        """初始化 Redis 连接"""
+        async with get_data_init_lock():  # 防止并发初始化
             if self._initialized:
                 return
 
             try:
                 async with self._get_redis_connection() as redis:
-                    await redis.ping()
+                    await redis.ping()  # 测试连接
                     logger.info(
                         f"[{self.workspace}] Connected to Redis for doc status namespace {self.namespace}"
                     )
@@ -601,18 +668,16 @@ class RedisDocStatusStorage(DocStatusStorage):
                 logger.error(
                     f"[{self.workspace}] Failed to connect to Redis for doc status: {e}"
                 )
-                # Clean up on connection failure
                 await self.close()
                 raise
 
     @asynccontextmanager
     async def _get_redis_connection(self):
-        """Safe context manager for Redis operations."""
+        """安全的 Redis 操作上下文管理器"""
         if not self._redis:
             raise ConnectionError("Redis connection not initialized")
 
         try:
-            # Use the existing Redis instance with shared pool
             yield self._redis
         except ConnectionError as e:
             logger.error(
@@ -659,23 +724,26 @@ class RedisDocStatusStorage(DocStatusStorage):
         """Ensure Redis resources are cleaned up when exiting context."""
         await self.close()
 
+    # ==================== 文档状态 CRUD 方法 ====================
+
     async def filter_keys(self, keys: set[str]) -> set[str]:
-        """Return keys that should be processed (not in storage or not successfully processed)"""
+        """返回需要处理的键（不在存储中或未成功处理的）"""
         async with self._get_redis_connection() as redis:
             pipe = redis.pipeline()
             keys_list = list(keys)
             for key in keys_list:
-                pipe.exists(f"{self.final_namespace}:{key}")
+                pipe.exists(f"{self.final_namespace}:{key}")  # 检查是否存在
             results = await pipe.execute()
-
+            # 返回不存在的键（需要处理的）
             existing_ids = {keys_list[i] for i, exists in enumerate(results) if exists}
             return set(keys) - existing_ids
 
     async def get_by_ids(self, ids: list[str]) -> list[dict[str, Any]]:
+        """批量获取文档状态数据"""
         ordered_results: list[dict[str, Any] | None] = []
         async with self._get_redis_connection() as redis:
             try:
-                pipe = redis.pipeline()
+                pipe = redis.pipeline()  # 使用管道批量获取
                 for id in ids:
                     pipe.get(f"{self.final_namespace}:{id}")
                 results = await pipe.execute()
@@ -690,31 +758,33 @@ class RedisDocStatusStorage(DocStatusStorage):
                             )
                             raise
                     else:
-                        ordered_results.append(None)
+                        ordered_results.append(None)  # 不存在的返回 None
             except Exception as e:
                 logger.error(f"[{self.workspace}] Error in get_by_ids: {e}")
                 raise
         return ordered_results
 
     async def get_status_counts(self) -> dict[str, int]:
-        """Get counts of documents in each status"""
+        """获取每个状态的文档数量（用于前端显示统计）"""
+        # 初始化每个状态的计数为 0
         counts = {status.value: 0 for status in DocStatus}
         async with self._get_redis_connection() as redis:
             try:
-                # Use SCAN to iterate through all keys in the namespace
+                # 使用 SCAN 遍历命名空间下的所有键
+                # 【为什么用 SCAN 而不是 KEYS？】KEYS 会阻塞服务器，SCAN 是渐进式遍历
                 cursor = 0
                 while True:
                     cursor, keys = await redis.scan(
                         cursor, match=f"{self.final_namespace}:*", count=1000
                     )
                     if keys:
-                        # Get all values in batch
+                        # 批量获取所有值
                         pipe = redis.pipeline()
                         for key in keys:
                             pipe.get(key)
                         values = await pipe.execute()
 
-                        # Count statuses
+                        # 统计各状态的文档数
                         for value in values:
                             if value:
                                 try:
@@ -723,9 +793,9 @@ class RedisDocStatusStorage(DocStatusStorage):
                                     if status in counts:
                                         counts[status] += 1
                                 except json.JSONDecodeError:
-                                    continue
+                                    continue  # 跳过解析失败的数据
 
-                    if cursor == 0:
+                    if cursor == 0:  # SCAN 返回 0 表示遍历完成
                         break
             except Exception as e:
                 logger.error(f"[{self.workspace}] Error getting status counts: {e}")
@@ -735,23 +805,20 @@ class RedisDocStatusStorage(DocStatusStorage):
     async def get_docs_by_status(
         self, status: DocStatus
     ) -> dict[str, DocProcessingStatus]:
-        """Get all documents with a specific status"""
+        """获取指定状态的所有文档"""
         return await self.get_docs_by_statuses([status])
 
     async def get_docs_by_statuses(
         self, statuses: list[DocStatus]
     ) -> dict[str, DocProcessingStatus]:
-        """Get all documents matching any of the given statuses in a single SCAN pass.
+        """获取匹配任意指定状态的所有文档（单次 SCAN 遍历）
 
-        Redis has no server-side multi-value filter, so documents must be fetched
-        and filtered in Python.  This override performs a single SCAN + pipeline
-        GET over the keyspace, filtering against a set of status values.  The
-        previous pattern of N separate get_docs_by_status() calls would do N full
-        SCANs (one per status), so this reduces keyspace traversal from N passes to one.
+        Redis 没有服务器端的多值筛选，所以需要在 Python 中获取并过滤。
+        这个实现用一次 SCAN + 管道 GET 遍历所有键，比每个状态单独 SCAN 更高效。
         """
         if not statuses:
             return {}
-        status_values = {s.value for s in statuses}
+        status_values = {s.value for s in statuses}  # 状态值集合
         result = {}
         async with self._get_redis_connection() as redis:
             try:
@@ -771,11 +838,13 @@ class RedisDocStatusStorage(DocStatusStorage):
                                 continue
                             try:
                                 doc_data = json.loads(value)
+                                # 只保留匹配状态的文档
                                 if doc_data.get("status") not in status_values:
                                     continue
-                                doc_id = key.split(":", 1)[1]
+                                doc_id = key.split(":", 1)[1]  # 提取文档 ID
                                 data = doc_data.copy()
-                                data.pop("content", None)
+                                data.pop("content", None)  # 移除大文本内容（节省内存）
+                                # 确保必要字段存在
                                 if "file_path" not in data:
                                     data["file_path"] = "no-file-path"
                                 if "metadata" not in data:

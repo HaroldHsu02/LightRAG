@@ -1,12 +1,36 @@
+"""
+lollms.py - LoLLMs (Lord of Large Language Models) 本地 LLM 接口
+
+【文件作用】
+本文件实现了与 LoLLMs 服务器的交互：
+- lollms_model_complete_if_cache(): LLM 文本生成（带缓存和重试）
+
+【什么是 LoLLMs？】
+LoLLMs 是一个本地大语言模型服务器，
+提供简单的 HTTP API 来运行各种开源 LLM。
+
+【核心特性】
+1. 自动重试：网络错误时自动重试
+2. 缓存支持：相同 prompt 不重复调用
+3. 流式输出：支持逐字返回结果
+"""
+
+# 导入 sys - 系统相关功能（检查 Python 版本）
 import sys
+# 导入 warnings - 用于发出警告信息
 import warnings
 
+# 根据 Python 版本导入 AsyncIterator（异步迭代器）
+# 【什么是异步迭代器？】
+# 异步迭代器用于逐个获取异步数据（如流式 LLM 输出的每个字）
 if sys.version_info < (3, 9):
     from typing import AsyncIterator
 else:
     from collections.abc import AsyncIterator
-import pipmaster as pm  # Pipmaster for dynamic library install
+# 导入 pipmaster - 自动安装缺失依赖
+import pipmaster as pm
 
+# 自动安装 aiohttp（异步 HTTP 客户端）
 if not pm.is_installed("aiohttp"):
     pm.install("aiohttp")
 

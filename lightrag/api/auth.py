@@ -1,17 +1,48 @@
+"""
+auth.py - LightRAG API 认证模块
+
+【文件作用】
+本文件实现了 LightRAG API 服务器的认证功能：
+- JWT 令牌生成和验证
+- 用户登录认证
+- API Key 验证
+- 访客模式支持
+
+【什么是 JWT？】
+JWT (JSON Web Token) 是一种安全的身份验证方式：
+1. 用户登录成功后，服务器生成一个加密的令牌
+2. 客户端后续请求时携带这个令牌
+3. 服务器验证令牌有效性，无需每次都查数据库
+
+【认证流程】
+1. 用户发送用户名+密码 → /login
+2. 服务器验证密码 → 生成 JWT 令牌
+3. 客户端携带令牌访问 API
+4. 服务器验证令牌 → 允许访问
+"""
+
+# 导入日期时间工具（用于令牌过期时间计算）
 from datetime import datetime, timedelta, timezone
 
+# 导入 jwt 库 - 用于生成和验证 JWT 令牌
 import jwt
+# 导入 dotenv - 从 .env 文件加载环境变量
 from dotenv import load_dotenv
+# 导入 FastAPI 的 HTTP 异常和状态码
 from fastapi import HTTPException, status
+# 导入 Pydantic 数据模型（用于请求体验证）
 from pydantic import BaseModel
 
+# 导入日志记录器
 from ..utils import logger
+# 导入默认令牌密钥和全局参数
 from .config import DEFAULT_TOKEN_SECRET, global_args
+# 导入密码验证函数
 from .passwords import verify_password
 
-# use the .env that is inside the current folder
-# allows to use different .env file for each lightrag instance
-# the OS environment variables take precedence over the .env file
+# 加载当前目录的 .env 文件
+# 允许每个 LightRAG 实例使用不同的 .env 文件
+# 操作系统环境变量优先于 .env 文件
 load_dotenv(dotenv_path=".env", override=False)
 
 

@@ -1,53 +1,86 @@
-from __future__ import annotations
+"""LightRAG 基础定义 —— 核心数据结构和抽象接口
 
-from abc import ABC, abstractmethod
-from enum import Enum
-import os
-from dotenv import load_dotenv
-from dataclasses import dataclass, field
+【文件作用】
+本文件定义了 LightRAG 的核心数据结构和抽象接口：
+- QueryParam: 查询参数配置（检索模式、Token 限制等）
+- StorageNameSpace: 存储基类（所有存储后端的公共接口）
+- BaseVectorStorage: 向量存储抽象基类
+- BaseKVStorage: 键值存储抽象基类
+- BaseGraphStorage: 图存储抽象基类
+- BaseDocStatusStorage: 文档状态存储抽象基类
+
+【什么是抽象基类？】
+抽象基类定义了"接口规范"，就像 USB 接口标准：
+- 规定了必须实现哪些方法
+- 不关心具体怎么实现
+- 所有存储后端（JSON、PostgreSQL、Neo4j 等）都实现这些接口
+"""
+
+# ==================== 导入依赖 ====================
+from __future__ import annotations  # 支持新式类型注解
+
+from abc import ABC, abstractmethod  # 抽象基类和抽象方法
+from enum import Enum                # 枚举类型
+import os                            # 操作系统接口
+from dotenv import load_dotenv       # 环境变量加载
+from dataclasses import dataclass, field  # 数据类
 from typing import (
-    Any,
-    Literal,
-    TypedDict,
-    TypeVar,
-    Optional,
-    Dict,
-    List,
-    AsyncIterator,
+    Any,            # 任意类型
+    Literal,        # 字面量类型（限制可选值）
+    TypedDict,      # 类型化字典
+    TypeVar,        # 类型变量（泛型）
+    Optional,       # 可选类型
+    Dict,           # 字典类型
+    List,           # 列表类型
+    AsyncIterator,  # 异步迭代器
 )
-from .utils import EmbeddingFunc
-from .types import KnowledgeGraph
+from .utils import EmbeddingFunc      # 嵌入函数包装器
+from .types import KnowledgeGraph     # 知识图谱类型
+# 默认常量
 from .constants import (
-    DEFAULT_TOP_K,
-    DEFAULT_CHUNK_TOP_K,
-    DEFAULT_MAX_ENTITY_TOKENS,
-    DEFAULT_MAX_RELATION_TOKENS,
-    DEFAULT_MAX_TOTAL_TOKENS,
-    DEFAULT_OLLAMA_MODEL_NAME,
-    DEFAULT_OLLAMA_MODEL_TAG,
-    DEFAULT_OLLAMA_MODEL_SIZE,
-    DEFAULT_OLLAMA_CREATED_AT,
-    DEFAULT_OLLAMA_DIGEST,
+    DEFAULT_TOP_K,                    # 默认 Top-K
+    DEFAULT_CHUNK_TOP_K,              # 默认文本块 Top-K
+    DEFAULT_MAX_ENTITY_TOKENS,        # 默认实体最大 Token
+    DEFAULT_MAX_RELATION_TOKENS,      # 默认关系最大 Token
+    DEFAULT_MAX_TOTAL_TOKENS,         # 默认总最大 Token
+    DEFAULT_OLLAMA_MODEL_NAME,        # 默认 Ollama 模型名
+    DEFAULT_OLLAMA_MODEL_TAG,         # 默认 Ollama 模型标签
+    DEFAULT_OLLAMA_MODEL_SIZE,        # 默认 Ollama 模型大小
+    DEFAULT_OLLAMA_CREATED_AT,        # 默认 Ollama 创建时间
+    DEFAULT_OLLAMA_DIGEST,            # 默认 Ollama 摘要
 )
 
-# use the .env that is inside the current folder
-# allows to use different .env file for each lightrag instance
-# the OS environment variables take precedence over the .env file
+# 加载 .env 环境变量文件
 load_dotenv(dotenv_path=".env", override=False)
 
 
+# ==================== Ollama 服务器信息 ====================
+
+
 class OllamaServerInfos:
+    """Ollama 服务器信息 —— 用于 Ollama 兼容 API
+
+    【作用】
+    LightRAG 提供了 Ollama 兼容的 API 接口，
+    这个类存储了模拟 Ollama 服务器所需的信息（模型名、标签等）。
+    这样用户可以用 Ollama 客户端连接 LightRAG。
+    """
+
     def __init__(self, name=None, tag=None):
+        # 模型名称（从环境变量或默认值）
         self._lightrag_name = name or os.getenv(
             "OLLAMA_EMULATING_MODEL_NAME", DEFAULT_OLLAMA_MODEL_NAME
         )
+        # 模型标签（如 "latest"）
         self._lightrag_tag = tag or os.getenv(
             "OLLAMA_EMULATING_MODEL_TAG", DEFAULT_OLLAMA_MODEL_TAG
         )
-        self.LIGHTRAG_SIZE = DEFAULT_OLLAMA_MODEL_SIZE
-        self.LIGHTRAG_CREATED_AT = DEFAULT_OLLAMA_CREATED_AT
-        self.LIGHTRAG_DIGEST = DEFAULT_OLLAMA_DIGEST
+        self.LIGHTRAG_SIZE = DEFAULT_OLLAMA_MODEL_SIZE        # 模型大小
+        self.LIGHTRAG_CREATED_AT = DEFAULT_OLLAMA_CREATED_AT  # 创建时间
+        self.LIGHTRAG_DIGEST = DEFAULT_OLLAMA_DIGEST          # 摘要哈希
 
+    # 【@property 装饰器】
+    # 让方法像属性一样访问：obj.LIGHTRAG_NAME 而不是 obj.LIGHTRAG_NAME()
     @property
     def LIGHTRAG_NAME(self):
         return self._lightrag_name
@@ -66,170 +99,219 @@ class OllamaServerInfos:
 
     @property
     def LIGHTRAG_MODEL(self):
+        # 返回完整的模型标识（如 "lightrag:latest"）
         return f"{self._lightrag_name}:{self._lightrag_tag}"
 
 
+# ==================== 文本块数据结构 ====================
+
+
+# 【TypedDict 是什么？】
+# TypedDict 定义了一个字典的"形状"，规定它必须有哪些键和值类型。
+# 与普通 dict 不同，TypedDict 让 IDE 能检查键名是否正确。
 class TextChunkSchema(TypedDict):
-    tokens: int
-    content: str
-    full_doc_id: str
-    chunk_order_index: int
+    """文本块的数据结构
+
+    【什么是文本块？】
+    文档被分割成多个小片段（块），每个块包含：
+    - tokens: Token 数量（用于计算上下文窗口）
+    - content: 文本内容
+    - full_doc_id: 所属文档的 ID
+    - chunk_order_index: 在文档中的顺序位置
+    """
+    tokens: int           # Token 数量
+    content: str          # 文本内容
+    full_doc_id: str      # 所属文档 ID
+    chunk_order_index: int  # 块在文档中的顺序
 
 
+# 类型变量（用于泛型函数）
 T = TypeVar("T")
+
+
+# ==================== 查询参数配置 ====================
 
 
 @dataclass
 class QueryParam:
-    """Configuration parameters for query execution in LightRAG."""
+    """查询参数配置 —— 控制 LightRAG 的检索和生成行为
 
-    mode: Literal["local", "global", "hybrid", "naive", "mix", "bypass"] = "mix"
-    """Specifies the retrieval mode:
-    - "local": Focuses on context-dependent information.
-    - "global": Utilizes global knowledge.
-    - "hybrid": Combines local and global retrieval methods.
-    - "naive": Performs a basic search without advanced techniques.
-    - "mix": Integrates knowledge graph and vector retrieval.
+    【作用】
+    这个数据类包含了执行查询时的所有配置选项：
+    - 检索模式（local/global/hybrid/naive/mix）
+    - Token 限制（控制上下文大小）
+    - 输出格式（流式/非流式）
+    - 重排序设置
+
+    【使用示例】
+    ```python
+    result = await rag.aquery(
+        "你的问题",
+        param=QueryParam(mode="hybrid", top_k=60)
+    )
+    ```
     """
 
+    # --- 检索模式 ---
+    # 【Literal 类型】限制只能是指定的几个值之一
+    mode: Literal["local", "global", "hybrid", "naive", "mix", "bypass"] = "mix"
+    """检索模式：
+    - "local": 局部检索，关注特定实体的上下文
+    - "global": 全局检索，利用社区/摘要的广泛知识
+    - "hybrid": 混合检索，结合 local 和 global
+    - "naive": 朴素检索，直接向量搜索（不用图谱）
+    - "mix": 混合检索，整合知识图谱和向量检索（推荐）
+    - "bypass": 跳过检索，直接发送给 LLM
+    """
+
+    # --- 输出控制 ---
     only_need_context: bool = False
-    """If True, only returns the retrieved context without generating a response."""
+    """如果为 True，只返回检索到的上下文，不生成回答"""
 
     only_need_prompt: bool = False
-    """If True, only returns the generated prompt without producing a response."""
+    """如果为 True，只返回生成的 prompt，不发送请求"""
 
     response_type: str = "Multiple Paragraphs"
-    """Defines the response format. Examples: 'Multiple Paragraphs', 'Single Paragraph', 'Bullet Points'."""
+    """回答格式：'Multiple Paragraphs'、'Single Paragraph'、'Bullet Points' 等"""
 
     stream: bool = False
-    """If True, enables streaming output for real-time responses."""
+    """如果为 True，启用流式输出（逐字显示）"""
 
+    # --- 检索数量控制 ---
     top_k: int = int(os.getenv("TOP_K", str(DEFAULT_TOP_K)))
-    """Number of top items to retrieve. Represents entities in 'local' mode and relationships in 'global' mode."""
+    """从知识图谱检索的实体/关系数量"""
 
     chunk_top_k: int = int(os.getenv("CHUNK_TOP_K", str(DEFAULT_CHUNK_TOP_K)))
-    """Number of text chunks to retrieve initially from vector search and keep after reranking.
-    If None, defaults to top_k value.
-    """
+    """从向量搜索检索的文本块数量"""
 
+    # --- Token 限制（控制上下文窗口大小） ---
     max_entity_tokens: int = int(
         os.getenv("MAX_ENTITY_TOKENS", str(DEFAULT_MAX_ENTITY_TOKENS))
     )
-    """Maximum number of tokens allocated for entity context in unified token control system."""
+    """实体上下文的最大 Token 数"""
 
     max_relation_tokens: int = int(
         os.getenv("MAX_RELATION_TOKENS", str(DEFAULT_MAX_RELATION_TOKENS))
     )
-    """Maximum number of tokens allocated for relationship context in unified token control system."""
+    """关系上下文的最大 Token 数"""
 
     max_total_tokens: int = int(
         os.getenv("MAX_TOTAL_TOKENS", str(DEFAULT_MAX_TOTAL_TOKENS))
     )
-    """Maximum total tokens budget for the entire query context (entities + relations + chunks + system prompt)."""
+    """总上下文的最大 Token 数（实体 + 关系 + 文本块 + 系统提示）"""
 
+    # --- 关键词（用于检索优化） ---
     hl_keywords: list[str] = field(default_factory=list)
-    """List of high-level keywords to prioritize in retrieval."""
+    """高层关键词（用于全局检索）"""
 
     ll_keywords: list[str] = field(default_factory=list)
-    """List of low-level keywords to refine retrieval focus."""
+    """低层关键词（用于局部检索）"""
 
-    # History mesages is only send to LLM for context, not used for retrieval
+    # --- 对话历史 ---
     conversation_history: list[dict[str, str]] = field(default_factory=list)
-    """Stores past conversation history to maintain context.
-    Format: [{"role": "user/assistant", "content": "message"}].
-    """
+    """对话历史记录，格式: [{"role": "user/assistant", "content": "消息"}]"""
 
+    # --- 用户自定义提示 ---
     user_prompt: str | None = None
-    """User-provided prompt for the query.
-    Addition instructions for LLM. If provided, this will be inject into the prompt template.
-    It's purpose is the let user customize the way LLM generate the response.
-    """
+    """用户自定义提示词，会注入到 prompt 模板中"""
 
+    # --- 重排序 ---
     enable_rerank: bool = os.getenv("RERANK_BY_DEFAULT", "true").lower() == "true"
-    """Enable reranking for retrieved text chunks. If True but no rerank model is configured, a warning will be issued.
-    Default is True to enable reranking when rerank model is available.
-    """
+    """是否启用重排序（提高检索精度，需要配置重排序模型）"""
 
+    # --- 引用信息 ---
     include_references: bool = False
-    """If True, includes reference list in the response for supported endpoints.
-    This parameter controls whether the API response includes a references field
-    containing citation information for the retrieved content.
-    """
+    """是否在响应中包含引用信息"""
+
+
+# ==================== 存储抽象基类 ====================
+# 【什么是抽象基类？】
+# 抽象基类定义了所有存储后端必须实现的接口。
+# 就像 USB 接口标准：不管你是 U 盘、移动硬盘还是键盘，
+# 只要符合 USB 标准就能连接电脑。
+# 同样，不管你是 JSON 文件、PostgreSQL 还是 Neo4j，
+# 只要实现了这些接口就能被 LightRAG 使用。
 
 
 @dataclass
 class StorageNameSpace(ABC):
-    namespace: str
-    workspace: str
-    global_config: dict[str, Any]
+    """存储命名空间基类 —— 所有存储后端的公共父类
+
+    【作用】
+    定义了所有存储后端共有的属性和方法：
+    - namespace: 命名空间（区分不同类型的存储）
+    - workspace: 工作区（用于数据隔离）
+    - global_config: 全局配置
+    - initialize(): 初始化存储
+    - finalize(): 关闭存储
+    - index_done_callback(): 索引完成后的回调
+    - drop(): 删除所有数据
+    """
+
+    namespace: str              # 命名空间（如 "kv_store"、"vector_store"）
+    workspace: str              # 工作区名称（用于数据隔离）
+    global_config: dict[str, Any]  # 全局配置字典
 
     async def initialize(self):
-        """Initialize the storage"""
+        """初始化存储（子类可重写）"""
         pass
 
     async def finalize(self):
-        """Finalize the storage"""
+        """关闭存储（子类可重写）"""
         pass
 
     @abstractmethod
     async def index_done_callback(self) -> None:
-        """Commit the storage operations after indexing"""
+        """索引完成后的回调（子类必须实现）
+
+        在一批文档处理完成后调用，用于：
+        - 将缓存的数据写入磁盘
+        - 提交数据库事务
+        """
 
     async def drop_pending_index_ops(self) -> None:
-        """Discard any not-yet-flushed buffered index ops.
+        """丢弃未刷新的缓存索引操作
 
-        Backends that defer writes to ``index_done_callback`` (via an
-        in-memory ``_pending_*`` buffer) override this to clear that buffer.
-        The pipeline calls it when a batch is aborting on an internal error:
-        every still-buffered record belongs to a document that is being
-        marked FAILED and fully reprocessed on the next run, so dropping the
-        buffer is safe and prevents the poisoned/stale records from being
-        re-flushed by the remaining in-flight documents or carried over to
-        the next batch. Immediate-write backends keep the default no-op.
+        当批次因内部错误中止时调用，清除缓存中的未完成记录。
+        这些记录属于失败的文档，下次会重新处理。
         """
         return None
 
     @abstractmethod
     async def drop(self) -> dict[str, str]:
-        """Drop all data from storage and clean up resources
+        """删除所有数据并清理资源（子类必须实现）
 
-        This abstract method defines the contract for dropping all data from a storage implementation.
-        Each storage type must implement this method to:
-        1. Clear all data from memory and/or external storage
-        2. Remove any associated storage files if applicable
-        3. Reset the storage to its initial state
-        4. Handle cleanup of any resources
-        5. Notify other processes if necessary
-        6. This action should persistent the data to disk immediately.
-
-        Returns:
-            dict[str, str]: Operation status and message with the following format:
-                {
-                    "status": str,  # "success" or "error"
-                    "message": str  # "data dropped" on success, error details on failure
-                }
-
-        Implementation specific:
-        - On success: return {"status": "success", "message": "data dropped"}
-        - On failure: return {"status": "error", "message": "<error details>"}
-        - If not supported: return {"status": "error", "message": "unsupported"}
+        返回:
+            dict: {"status": "success"/"error", "message": "描述信息"}
         """
+
+
+# ==================== 向量存储抽象基类 ====================
 
 
 @dataclass
 class BaseVectorStorage(StorageNameSpace, ABC):
-    embedding_func: EmbeddingFunc
-    cosine_better_than_threshold: float = field(default=0.2)
-    meta_fields: set[str] = field(default_factory=set)
+    """向量存储抽象基类 —— 所有向量数据库的公共接口
+
+    【什么是向量存储？】
+    向量存储将文本转换为数字向量（嵌入），
+    然后可以通过计算向量之间的距离来找到相似的文本。
+    这是 RAG 系统的核心组件之一。
+
+    【子类示例】
+    - NanoVectorDBStorage: 轻量级本地向量库
+    - MilvusVectorDBStorage: Milvus 分布式向量数据库
+    - PGVectorStorage: PostgreSQL + pgvector 扩展
+    """
+
+    embedding_func: EmbeddingFunc  # 嵌入函数（将文本转为向量）
+    cosine_better_than_threshold: float = field(default=0.2)  # 余弦相似度阈值
+    meta_fields: set[str] = field(default_factory=set)  # 元数据字段集合
 
     def _validate_embedding_func(self):
-        """Validate that embedding_func is provided.
+        """验证嵌入函数是否已提供
 
-        This method should be called at the beginning of __post_init__
-        in all vector storage implementations.
-
-        Raises:
-            ValueError: If embedding_func is None
+        所有向量存储实现的 __post_init__ 中应调用此方法。
         """
         if self.embedding_func is None:
             raise ValueError(

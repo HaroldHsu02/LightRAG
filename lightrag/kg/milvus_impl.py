@@ -1,33 +1,72 @@
+"""
+milvus_impl.py - Milvus 向量数据库存储实现
+
+【文件作用】
+本文件实现了基于 Milvus 的向量存储后端。
+Milvus 是一个开源的向量数据库，专为大规模相似度搜索设计。
+
+【什么是 Milvus？】
+Milvus 是 Zilliz 公司开发的向量数据库，支持十亿级向量的快速检索。
+它使用 HNSW、IVF 等索引算法实现高效的近似最近邻搜索。
+
+【在 LightRAG 中的作用】
+- MilvusVectorStorage: 存储实体/关系/文本块的嵌入向量
+- 支持按语义相似度检索最相关的实体和关系
+- 支持工作空间隔离（通过 partition 分区）
+
+【核心特性】
+1. 自动创建 Collection 和索引
+2. 批量写入（upsert）优化
+3. 工作空间分区隔离
+4. 自动重试机制
+"""
+
+# 导入 asyncio - Python 异步编程核心库
 import asyncio
+# 导入 json - 用于解析和生成 JSON 数据
 import json
+# 导入 os - 操作系统接口（读取环境变量等）
 import os
+# 导入 time - 时间模块（用于性能计时）
 import time
+# 导入类型提示工具
 from typing import Any, final, Optional, Dict
+# 导入 dataclass 装饰器和 fields 函数（用于获取数据类的所有字段）
 from dataclasses import dataclass, fields
+# 导入 numpy - 数值计算库（向量操作用）
 import numpy as np
+# 从工具模块导入辅助函数
 from lightrag.utils import (
-    logger,
-    compute_mdhash_id,
-    _cooperative_yield,
-    validate_workspace,
+    logger,                # 日志记录器
+    compute_mdhash_id,     # 计算 MD5 哈希 ID
+    _cooperative_yield,    # 协作式让出（防止长时间占用事件循环）
+    validate_workspace,    # 验证工作空间名称是否合法
 )
+# 导入向量存储抽象基类
 from ..base import BaseVectorStorage
+# 导入常量
 from ..constants import (
-    DEFAULT_MAX_FILE_PATH_LENGTH,
-    DEFAULT_QUERY_PRIORITY,
-    GRAPH_FIELD_SEP,
+    DEFAULT_MAX_FILE_PATH_LENGTH,  # 文件路径字段最大长度
+    DEFAULT_QUERY_PRIORITY,        # 查询优先级
+    GRAPH_FIELD_SEP,               # 图字段分隔符
 )
+# 导入共享存储工具（数据初始化锁和命名空间锁）
 from ..kg.shared_storage import get_data_init_lock, get_namespace_lock
+# 导入 pipmaster - 用于自动安装缺失的依赖包
 import pipmaster as pm
 
+# 自动安装 pymilvus（如果尚未安装）
 if not pm.is_installed("pymilvus"):
     pm.install("pymilvus>=2.6.2")
 
+# 导入配置文件解析器
 import configparser
+# 导入 gRPC 库（Milvus 底层通信协议）
 import grpc  # type: ignore
+# 导入 pymilvus 客户端组件
 from pymilvus import (  # type: ignore
-    MilvusClient,
-    MilvusException,
+    MilvusClient,        # Milvus 客户端主类
+    MilvusException,     # Milvus 异常类
     DataType,
     CollectionSchema,
     FieldSchema,

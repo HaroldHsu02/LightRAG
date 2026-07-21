@@ -1,21 +1,49 @@
+"""
+rerank.py - 重排序（Rerank）模块
+
+【文件作用】
+本文件实现了检索结果的重排序功能。
+重排序是在初步检索后，用更精确的模型对结果重新排序，
+提高最终返回结果的相关性。
+
+【什么是重排序？】
+想象你在图书馆找书：
+1. 初步检索：快速找到 100 本可能相关的书（向量相似度）
+2. 重排序：仔细阅读这 100 本的摘要，精确排序找出最相关的 10 本
+
+重排序模型比向量搜索更精确，但也更慢，
+所以只对初步检索的少量结果进行重排序。
+
+【支持的重排序服务】
+- Jina AI Reranker
+- 自定义 HTTP 重排序服务
+"""
+
+# 启用延迟注解求值
 from __future__ import annotations
 
+# 导入 os - 操作系统接口（读取环境变量）
 import os
+# 导入 aiohttp - 异步 HTTP 客户端（发送重排序请求）
 import aiohttp
+# 导入类型提示工具
 from typing import Any, List, Dict, Optional, Tuple
+# 导入 tenacity 重试库组件（网络错误时自动重试）
 from tenacity import (
-    retry,
-    stop_after_attempt,
-    wait_exponential,
-    retry_if_exception_type,
+    retry,                       # 重试装饰器
+    stop_after_attempt,          # 最大重试次数
+    wait_exponential,            # 指数退避等待
+    retry_if_exception_type,     # 指定触发重试的异常类型
 )
+# 导入日志记录器
 from .utils import logger
 
+# 导入 dotenv - 从 .env 文件加载环境变量
 from dotenv import load_dotenv
 
-# use the .env that is inside the current folder
-# allows to use different .env file for each lightrag instance
-# the OS environment variables take precedence over the .env file
+# 加载当前目录的 .env 文件
+# 允许每个 LightRAG 实例使用不同的 .env 文件
+# 操作系统环境变量优先于 .env 文件
 load_dotenv(dotenv_path=".env", override=False)
 
 

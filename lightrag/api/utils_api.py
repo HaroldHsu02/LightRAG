@@ -1,16 +1,39 @@
 """
-Utility functions for the LightRAG API.
+utils_api.py - LightRAG API 工具函数模块
+
+【文件作用】
+本文件提供 LightRAG API 服务器的各种工具函数：
+- 服务器信息打印（启动横幅）
+- 环境变量验证
+- LLM/嵌入绑定配置解析
+- 存储后端配置验证
+- 日志配置
+
+【主要功能】
+1. 打印服务器启动信息（版本、地址、配置等）
+2. 验证必需的环境变量是否已配置
+3. 解析 LLM 和嵌入函数的绑定配置
+4. 配置日志系统（文件 + 控制台）
 """
 
+# 导入 os - 操作系统接口（读取环境变量）
 import os
+# 导入 argparse - 命令行参数解析
 import argparse
+# 导入类型提示工具
 from typing import Optional, List, Tuple
+# 导入 sys - 系统相关功能
 import sys
+# 导入 time - 时间模块
 import time
+# 导入 logging - 日志模块
 import logging
+# 导入 ASCIIColors - 终端彩色输出（美化启动信息）
 from ascii_colors import ASCIIColors
+# 导入 API 版本号和核心版本号
 from .._version import __api_version__ as api_version
 from .._version import __version__ as core_version
+# 导入常量
 from lightrag.constants import (
     DEFAULT_FORCE_LLM_SUMMARY_ON_MERGE,
 )

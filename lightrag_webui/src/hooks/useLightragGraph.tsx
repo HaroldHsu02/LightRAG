@@ -1,76 +1,104 @@
-import Graph, { UndirectedGraph } from 'graphology'
-import { useCallback, useEffect, useRef, useState } from 'react'
-import { useTranslation } from 'react-i18next'
-import { errorMessage } from '@/lib/utils'
-import * as Constants from '@/lib/constants'
-import { useGraphStore, RawGraph, RawNodeType, RawEdgeType } from '@/stores/graph'
-import { toast } from 'sonner'
-import { queryGraphs } from '@/api/lightrag'
-import { useBackendState } from '@/stores/state'
-import { useSettingsStore } from '@/stores/settings'
+/**
+ * useLightragGraph.tsx - 知识图谱数据加载与处理的核心钩子
+ *
+ * 【文件作用】
+ * 这是前端知识图谱可视化的"数据引擎"。
+ * 它负责：
+ * 1. 从后端 API 获取知识图谱数据（节点和边）
+ * 2. 将原始数据转换为图结构（graphology 库）
+ * 3. 为每个节点计算颜色、位置等可视化属性
+ * 4. 管理加载状态、错误重试
+ *
+ * 【什么是 React 钩子（Hook）？】
+ * 钩子是 React 提供的特殊函数，以 "use" 开头。
+ * 它让函数组件能够使用状态、生命周期等特性。
+ * useLightragGraph 是一个自定义钩子，封装了图谱数据逻辑。
+ *
+ * 【什么是 graphology？】
+ * graphology 是一个 JavaScript 图数据结构库，
+ * 用来存储和操作"节点 + 边"组成的图。
+ */
+import Graph, { UndirectedGraph } from 'graphology' // 图数据结构库（无向图）
+import { useCallback, useEffect, useRef, useState } from 'react' // React 钩子
+import { useTranslation } from 'react-i18next' // 国际化翻译钩子
+import { errorMessage } from '@/lib/utils' // 错误消息提取工具
+import * as Constants from '@/lib/constants' // 常量定义
+import { useGraphStore, RawGraph, RawNodeType, RawEdgeType } from '@/stores/graph' // 图状态仓库和类型
+import { toast } from 'sonner' // 消息提示
+import { queryGraphs } from '@/api/lightrag' // 查询图谱的 API 函数
+import { useBackendState } from '@/stores/state' // 后端连接状态
+import { useSettingsStore } from '@/stores/settings' // 设置仓库
 
-import { resolveNodeColor, DEFAULT_NODE_COLOR } from '@/utils/graphColor'
+import { resolveNodeColor, DEFAULT_NODE_COLOR } from '@/utils/graphColor' // 节点颜色计算
 
-// Every node gets this border (the node-border program reads `borderColor`).
+// 所有节点的边框颜色（白色）
+// 节点边框程序会读取 borderColor 属性
 const NODE_BORDER_COLOR = '#FFFFFF'
 
-// Bounded auto-retry for transient graph fetch failures. We must NOT retry
-// without a cap (that was the original unbounded zero-backoff loop that
-// hammered the backend), but we also must not wedge the query permanently on
-// a single transient blip. After MAX_FETCH_RETRIES the query is suppressed
-// until the user changes a parameter or hits refresh (graphDataVersion bump).
-const MAX_FETCH_RETRIES = 3
-const RETRY_BASE_DELAY_MS = 1000 // 1s -> 2s -> 4s exponential backoff
+// 【自动重试机制】
+// 获取图谱数据失败时，最多重试 MAX_FETCH_RETRIES 次。
+// 不能无限重试（避免频繁请求后端），
+// 但也不能一次临时失败就永久放弃。
+// 超过最大重试次数后，查询会被抑制，
+// 直到用户改变参数或点击刷新。
+const MAX_FETCH_RETRIES = 3 // 最大重试次数
+const RETRY_BASE_DELAY_MS = 1000 // 重试延迟基数：1秒 → 2秒 → 4秒（指数退避）
 
-// Marks a TERMINAL failure that happened AFTER the network fetch succeeded:
-// building the sigma graph from the payload, or a store/sigma subscriber
-// throwing while applying it. These are deterministic — retrying re-fetches
-// identical data and fails identically — so they must NOT enter the bounded
-// backoff retry path (which exists only for transient network failures).
+// 【GraphBuildError：终止性错误】
+// 标记一种"网络请求成功但后续处理失败"的错误：
+// 比如从数据构建 sigma 图失败，或存储/订阅者应用数据时抛错。
+// 这类错误是确定性的（重试也会得到相同数据并同样失败），
+// 所以不应该进入重试逻辑（重试只适用于临时网络故障）。
 class GraphBuildError extends Error {
   constructor(cause: unknown) {
-    super('Graph build/apply failed')
-    this.name = 'GraphBuildError'
-    this.cause = cause
+    super('Graph build/apply failed') // 错误消息
+    this.name = 'GraphBuildError'    // 错误名称
+    this.cause = cause               // 原始错误原因
   }
 }
 
-// --- Performance helpers ----------------------------------------------------
+// --- 性能辅助函数 ----------------------------------------------------
 
-// Deterministic, cheap replacement for `seedrandom(node.id)`.
-// seedrandom's ARC4 setup does key mixing + a 256-iteration state init PER
-// INSTANCE, which is pure overhead when we only need two stable floats per
-// node. This hash gives the same property (same id -> same position) at a
-// tiny fraction of the cost.
+// 【节点位置哈希函数】
+// 为每个节点生成确定性的初始位置（相同 ID 总是得到相同位置）。
+// 为什么不用随机数？因为随机数每次加载位置都不同，
+// 用户体验不一致。用哈希可以保证同一节点每次都在同一位置。
+// 返回 {x, y}，都是 0~1 之间的小数。
 const hashNodeIdToPosition = (id: string): { x: number; y: number } => {
+  // 初始化两个哈希种子（不同的魔数）
   let h1 = 0xdeadbeef ^ id.length
   let h2 = 0x41c6ce57 ^ id.length
+  // 遍历 ID 的每个字符，混合进哈希值
   for (let i = 0; i < id.length; i++) {
-    const ch = id.charCodeAt(i)
-    h1 = Math.imul(h1 ^ ch, 2654435761)
+    const ch = id.charCodeAt(i) // 获取字符的 Unicode 编码
+    h1 = Math.imul(h1 ^ ch, 2654435761) // 位运算混合
     h2 = Math.imul(h2 ^ ch, 1597334677)
   }
+  // 最后一轮混合（提高哈希分布均匀性）
   h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909)
   h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909)
+  // >>> 0 转为无符号整数，除以 2^32 得到 0~1 的小数
   return { x: (h1 >>> 0) / 4294967296, y: (h2 >>> 0) / 4294967296 }
 }
 
-// Yield to the browser WITHOUT setTimeout's nested-timer clamp.
-// `await setTimeout(0)` in a loop is clamped to >= 4ms per call by the HTML
-// spec once timers nest more than 5 deep, so batched yielding via setTimeout
-// adds (items / batchSize) * 4ms of pure idle time on top of the real work.
-// scheduler.yield() (where available) or a MessageChannel message resolves in
-// microseconds instead.
+// 协作式让出浏览器主线程（Yield）。
+// 【为什么需要让出主线程？】
+// JavaScript 是单线程的。如果我们要处理成千上万个图节点和边，计算量很大，会把浏览器的主线程"卡死"，导致页面无法响应用户的点击和动画渲染。
+// 传统的做法是使用 `setTimeout(..., 0)`，但 HTML 规范规定：当定时器嵌套超过 5 层时，浏览器会强行限制最小延迟为 4 毫秒。
+// 这样在大量循环中累计的“空等时间”会非常长。
+// 本函数优先使用现代浏览器支持的 `scheduler.yield()`；若不支持，则利用 `MessageChannel` 创建一个微通道异步回调，
+// 可以在微秒级别内快速让出并恢复，大幅提升图数据加载的处理效率。
 const yieldToBrowser = (): Promise<void> => {
   const scheduler = (globalThis as { scheduler?: { yield?: () => Promise<void> } }).scheduler
   if (scheduler?.yield) return scheduler.yield()
   return new Promise<void>((resolve) => {
+    // MessageChannel 会创建一个双向通信信道，发送消息属于宏任务，但不受 4ms 延迟限制。
     const { port1, port2 } = new MessageChannel()
     port1.onmessage = () => {
-      port1.close()
-      resolve()
+      port1.close() // 关闭信道以释放内存。
+      resolve()     // 解决 Promise，让 await yieldToBrowser() 之后的代码得以继续执行。
     }
-    port2.postMessage(null)
+    port2.postMessage(null) // 发送空消息触发 port1 的回调。
   })
 }
 

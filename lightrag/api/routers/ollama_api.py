@@ -1,23 +1,58 @@
+"""
+ollama_api.py - Ollama 兼容 API 路由
+
+【文件作用】
+本文件实现了与 Ollama API 兼容的接口，
+让其他工具可以像调用 Ollama 一样调用 LightRAG。
+
+【什么是 Ollama 兼容 API？】
+Ollama 是一个流行的本地 LLM 运行工具，
+很多应用（如 Open WebUI、Continue 等）都支持 Ollama API。
+通过实现兼容接口，LightRAG 可以被这些应用直接使用。
+
+【主要接口】
+- GET /api/tags - 获取模型列表
+- POST /api/generate - 生成回答
+- POST /api/chat - 对话接口
+- GET /api/version - 获取版本信息
+"""
+
+# 导入 FastAPI 组件
 from fastapi import APIRouter, HTTPException, Request
+# 导入 Pydantic 数据模型
 from pydantic import BaseModel
+# 导入类型提示工具
 from typing import List, Dict, Any, Optional, Type
+# 导入日志记录器
 from lightrag.utils import logger
+# 导入 time - 时间模块（用于时间戳）
 import time
+# 导入 json - JSON 数据解析
 import json
+# 导入 re - 正则表达式（解析查询前缀）
 import re
+# 导入 Enum - 枚举类型（定义查询模式）
 from enum import Enum
+# 导入 StreamingResponse - 流式响应（逐字返回）
 from fastapi.responses import StreamingResponse
+# 导入 asyncio - 异步编程
 import asyncio
+# 导入 LightRAG 核心类和查询参数
 from lightrag import LightRAG, QueryParam
+# 导入查询优先级常量
 from lightrag.constants import DEFAULT_QUERY_PRIORITY
+# 导入分词器
 from lightrag.utils import TiktokenTokenizer
+# 导入认证依赖
 from lightrag.api.utils_api import get_combined_auth_dependency
 from fastapi import Depends
 
 
-# query mode according to query prefix (bypass is not LightRAG quer mode)
+# ==================== 查询模式枚举 ====================
+# 根据查询前缀确定查询模式（bypass 不是 LightRAG 查询模式）
 class SearchMode(str, Enum):
-    naive = "naive"
+    """Ollama 兼容的搜索模式枚举"""
+    naive = "naive"      # 纯向量搜索
     local = "local"
     global_ = "global"
     hybrid = "hybrid"

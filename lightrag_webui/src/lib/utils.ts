@@ -1,15 +1,40 @@
+/**
+ * utils.ts - 前端通用工具函数
+ *
+ * 【文件作用】
+ * 本文件提供前端应用的各种通用工具函数：
+ * - cn(): 合并 CSS 类名（支持 Tailwind CSS）
+ * - randomColor(): 生成随机颜色
+ * - 其他实用工具
+ *
+ * 【什么是 Tailwind CSS？】
+ * Tailwind 是一种“实用优先”的 CSS 框架，
+ * 用类名直接描述样式，如 "text-red-500" 表示红色文字。
+ */
+
+// 导入 clsx - 条件性合并类名
 import { clsx, type ClassValue } from 'clsx'
+// 导入 tailwind-merge - 智能合并 Tailwind 类名（解决冲突）
 import { twMerge } from 'tailwind-merge'
+// 导入 Zustand 类型
 import { StoreApi, UseBoundStore } from 'zustand'
 
+/**
+ * 合并 CSS 类名（支持条件性类名和 Tailwind 冲突解决）
+ * 例如: cn('px-2', isActive && 'bg-blue-500', 'px-4') => 'bg-blue-500 px-4'
+ */
 export function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs))
 }
 
+/**
+ * 生成随机十六进制颜色（如 "#a3f2c1"）
+ * 用于图谱节点的随机着色
+ */
 export function randomColor() {
-  const digits = '0123456789abcdef'
-  let code = '#'
-  for (let i = 0; i < 6; i++) {
+  const digits = '0123456789abcdef'  // 十六进制字符
+  let code = '#'                      // 颜色以 # 开头
+  for (let i = 0; i < 6; i++) {       // 生成 6 位十六进制数
     code += digits.charAt(Math.floor(Math.random() * 16))
   }
   return code

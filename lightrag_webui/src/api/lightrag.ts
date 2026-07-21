@@ -1,83 +1,120 @@
+/**
+ * LightRAG API 客户端 —— 前端与后端的所有通信
+ *
+ * 【文件作用】
+ * 本文件封装了所有与 LightRAG 后端 API 的交互：
+ * - 文档管理（上传、删除、扫描）
+ * - 知识图谱查询（获取节点、边、子图）
+ * - 检索查询（发送问题、获取回答）
+ * - 系统状态（健康检查、配置信息）
+ *
+ * 【什么是 API 客户端？】
+ * API 客户端是前端用来与后端服务器通信的工具。
+ * 就像你用手机 App 点外卖，App 是客户端，
+ * 外卖平台服务器是后端，它们通过 API 通信。
+ *
+ * 【axios 是什么？】
+ * axios 是一个流行的 HTTP 请求库，
+ * 用于发送 GET/POST/PUT/DELETE 等请求。
+ */
+
+// ==================== 导入依赖 ====================
+// axios: HTTP 请求库（发送 API 请求）
+// AxiosError: axios 的错误类型
 import axios, { AxiosError } from 'axios'
+// 常量：后端基础 URL、标签限制等
 import { backendBaseUrl, popularLabelsDefaultLimit, searchLabelsDefaultLimit } from '@/lib/constants'
+// 工具函数：错误消息提取
 import { errorMessage } from '@/lib/utils'
+// 状态管理：设置 store 和认证 store
 import { useSettingsStore } from '@/stores/settings'
 import { useAuthStore } from '@/stores/state'
+// 导航服务
 import { navigationService } from '@/services/navigation'
 
-// Types
+// ==================== 类型定义 ====================
+// 【TypeScript 类型】
+// 这些类型定义了 API 返回数据的结构，
+// 让 TypeScript 能检查我们是否正确使用这些数据。
+
+// 知识图谱节点类型
 export type LightragNodeType = {
-  id: string
-  labels: string[]
-  properties: Record<string, any>
+  id: string                    // 节点唯一标识
+  labels: string[]              // 节点标签（如 ["Person", "Scientist"]）
+  properties: Record<string, any>  // 节点属性（如 {name: "爱因斯坦", description: "..."})
 }
 
+// 知识图谱边类型（关系）
 export type LightragEdgeType = {
-  id: string
-  source: string
-  target: string
-  type: string
-  properties: Record<string, any>
+  id: string                    // 边唯一标识
+  source: string                // 起始节点 ID
+  target: string                // 目标节点 ID
+  type: string                  // 关系类型（如 "DISCOVERED"）
+  properties: Record<string, any>  // 边属性（如 {description: "发现了相对论"})
 }
 
+// 知识图谱类型（节点 + 边的集合）
 export type LightragGraphType = {
-  nodes: LightragNodeType[]
-  edges: LightragEdgeType[]
+  nodes: LightragNodeType[]     // 所有节点
+  edges: LightragEdgeType[]     // 所有边
 }
 
+// 队列状态类型（显示处理进度）
 export type LightragQueueStatus = {
-  available: boolean
-  queue_name?: string
-  max_async?: number
-  max_queue_size?: number
-  queued?: number
-  running?: number
-  in_flight?: number
-  worker_count?: number
-  initialized?: boolean
-  submitted_total?: number
-  completed_total?: number
-  failed_total?: number
-  cancelled_total?: number
-  rejected_total?: number
+  available: boolean            // 队列是否可用
+  queue_name?: string           // 队列名称
+  max_async?: number            // 最大并发数
+  max_queue_size?: number       // 最大队列大小
+  queued?: number               // 排队中的任务数
+  running?: number              // 正在运行的任务数
+  in_flight?: number            // 进行中的任务总数
+  worker_count?: number         // 工作器数量
+  initialized?: boolean         // 是否已初始化
+  submitted_total?: number      // 总提交数
+  completed_total?: number      // 总完成数
+  failed_total?: number         // 总失败数
+  cancelled_total?: number      // 总取消数
+  rejected_total?: number       // 总拒绝数
 }
 
+// 角色 LLM 配置类型
 export type LightragRoleLLMConfig = {
-  binding?: string | null
-  model?: string | null
-  host?: string | null
-  max_async?: number
-  timeout?: number
-  has_model_kwargs?: boolean
-  metadata?: Record<string, any>
+  binding?: string | null       // LLM 绑定（提供商）
+  model?: string | null         // 模型名称
+  host?: string | null          // 主机地址
+  max_async?: number            // 最大并发数
+  timeout?: number              // 超时时间
+  has_model_kwargs?: boolean    // 是否有模型参数
+  metadata?: Record<string, any>  // 元数据
 }
 
+// 系统状态类型（健康检查返回）
 export type LightragStatus = {
-  status: 'healthy'
-  working_directory: string
-  input_directory: string
-  configuration: {
-    llm_binding: string
-    llm_binding_host: string
-    llm_model: string
-    embedding_binding: string
-    embedding_binding_host: string
-    embedding_model: string
-    kv_storage: string
-    doc_status_storage: string
-    graph_storage: string
-    vector_storage: string
-    workspace?: string
-    storage_workspaces?: {
+  status: 'healthy'             // 状态（健康）
+  working_directory: string     // 工作目录
+  input_directory: string       // 输入目录
+  configuration: {              // 配置信息
+    llm_binding: string         // LLM 绑定
+    llm_binding_host: string    // LLM 主机
+    llm_model: string           // LLM 模型
+    embedding_binding: string   // 嵌入绑定
+    embedding_binding_host: string  // 嵌入主机
+    embedding_model: string     // 嵌入模型
+    kv_storage: string          // KV 存储后端
+    doc_status_storage: string  // 文档状态存储
+    graph_storage: string       // 图存储后端
+    vector_storage: string      // 向量存储后端
+    workspace?: string          // 工作区
+    storage_workspaces?: {      // 存储工作区详情
       kv_storage?: string | null
       doc_status_storage?: string | null
       graph_storage?: string | null
       vector_storage?: string | null
     }
-    max_graph_nodes?: string
-    enable_rerank?: boolean
-    rerank_binding?: string | null
-    rerank_model?: string | null
+    max_graph_nodes?: string    // 最大图节点数
+    enable_rerank?: boolean     // 是否启用重排序
+    rerank_binding?: string | null  // 重排序绑定
+    rerank_model?: string | null    // 重排序模型
     rerank_binding_host?: string | null
     rerank_max_async?: number
     rerank_timeout?: number

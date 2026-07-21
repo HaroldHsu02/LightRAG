@@ -1,144 +1,202 @@
-import os
-import sys
-import asyncio
-import multiprocessing as mp
-import uuid
-from multiprocessing.synchronize import Lock as ProcessLock
-from multiprocessing import Manager
-import time
-import logging
-from contextvars import ContextVar
-from typing import Any, Dict, List, Mapping, Optional, Union, TypeVar, Generic
+"""共享存储和跨进程同步 —— 多进程环境下的数据共享与锁机制
 
+【文件作用】
+本文件实现了 LightRAG 在多进程环境（如 Gunicorn 多 worker）下的：
+1. 共享数据管理：多个进程共享同一份数据（如管道状态 pipeline_status）
+2. 统一锁机制：UnifiedLock 同时支持 asyncio 锁和多进程锁
+3. 键控锁（Keyed Lock）：为每个键（如文档 ID）创建独立的锁
+4. 全局并发门控：跨 worker 的并发限制（如最大并行解析数）
+5. 队列统计聚合：汇总各 worker 的队列状态
+
+【为什么需要这个文件？】
+当 LightRAG 用 Gunicorn 启动多个 worker 进程时：
+- 每个进程有独立的内存，普通变量不能共享
+- 需要用 multiprocessing.Manager 创建共享字典
+- 需要用进程锁防止多个进程同时修改数据
+
+【核心概念】
+- 命名空间（namespace）：数据的逻辑分组（如 "pipeline_status"）
+- 工作区（workspace）：数据隔离的边界
+- 键控锁：为每个键创建独立的锁，避免全局锁导致的性能问题
+"""
+
+# ==================== 导入依赖 ====================
+import os           # 操作系统接口（获取进程 ID）
+import sys          # 系统相关（标准错误输出）
+import asyncio      # 异步编程
+import multiprocessing as mp  # 多进程支持
+import uuid         # 唯一标识符
+from multiprocessing.synchronize import Lock as ProcessLock  # 进程锁类型
+from multiprocessing import Manager  # 多进程管理器（创建共享数据）
+import time         # 时间相关
+import logging      # 日志
+from contextvars import ContextVar  # 上下文变量（协程局部存储）
+from typing import Any, Dict, List, Mapping, Optional, Union, TypeVar, Generic  # 类型提示
+
+# 常量导入（心跳、过期时间等配置）
 from lightrag.constants import (
-    DEFAULT_GLOBAL_SLOT_HEARTBEAT_TTL,
-    DEFAULT_GLOBAL_SLOT_SUSPECT_GRACE,
-    DEFAULT_GLOBAL_SLOT_WAITER_STALE_TTL,
-    DEFAULT_QUEUE_STATS_STALE_TTL,
+    DEFAULT_GLOBAL_SLOT_HEARTBEAT_TTL,      # 全局槽位心跳存活时间
+    DEFAULT_GLOBAL_SLOT_SUSPECT_GRACE,      # 可疑槽位宽限期
+    DEFAULT_GLOBAL_SLOT_WAITER_STALE_TTL,   # 等待者过期时间
+    DEFAULT_QUEUE_STATS_STALE_TTL,          # 队列统计过期时间
 )
-from lightrag.exceptions import PipelineNotInitializedError
+from lightrag.exceptions import PipelineNotInitializedError  # 管道未初始化异常
 
+# 调试开关：是否打印锁的详细信息
 DEBUG_LOCKS = False
 
 
-# Define a direct print function for critical logs that must be visible in all processes
-def direct_log(message, enable_output: bool = True, level: str = "DEBUG"):
-    """
-    Log a message directly to stderr to ensure visibility in all processes,
-    including the Gunicorn master process.
+# ==================== 直接日志函数 ====================
 
-    Args:
-        message: The message to log
-        level: Log level for message (control the visibility of the message by comparing with the current logger level)
-        enable_output: Enable or disable log message (Force to turn off the message,)
+
+def direct_log(message, enable_output: bool = True, level: str = "DEBUG"):
+    """直接输出日志到标准错误流
+
+    【为什么需要这个函数？】
+    在多进程环境中，普通的 logging 可能无法在所有进程中可见
+    （特别是 Gunicorn 主进程）。这个函数直接打印到 stderr，
+    确保关键日志在任何情况下都能看到。
+
+    参数:
+        message: 要记录的日志消息
+        enable_output: 是否启用输出（False 时强制关闭）
+        level: 日志级别（DEBUG/INFO/WARNING/ERROR/CRITICAL）
     """
+    # 如果禁用输出，直接返回
     if not enable_output:
         return
 
-    # Get the current logger level from the lightrag logger
+    # 获取当前日志级别（用于判断是否应该输出）
     try:
         from lightrag.utils import logger
-
         current_level = logger.getEffectiveLevel()
     except ImportError:
-        # Fallback if lightrag.utils is not available
+        # 如果 lightrag.utils 不可用，回退到 INFO 级别
         current_level = 20  # INFO
 
-    # Convert string level to numeric level for comparison
+    # 日志级别映射：字符串 → 数字
     level_mapping = {
-        "DEBUG": 10,  # DEBUG
-        "INFO": 20,  # INFO
-        "WARNING": 30,  # WARNING
-        "ERROR": 40,  # ERROR
-        "CRITICAL": 50,  # CRITICAL
+        "DEBUG": 10,     # 调试信息
+        "INFO": 20,      # 一般信息
+        "WARNING": 30,   # 警告
+        "ERROR": 40,     # 错误
+        "CRITICAL": 50,  # 严重错误
     }
     message_level = level_mapping.get(level.upper(), logging.DEBUG)
 
+    # 只有消息级别 >= 当前级别时才输出
     if message_level >= current_level:
         print(f"{level}: {message}", file=sys.stderr, flush=True)
 
 
-T = TypeVar("T")
+# ==================== 全局状态变量 ====================
+# 【模块级全局变量】
+# 这些变量在整个模块中共享，存储多进程环境的状态。
+# 注意：在多进程模式下，这些变量通过 Manager 在进程间共享。
+
+T = TypeVar("T")  # 类型变量（用于泛型）
+# 锁类型：可以是进程锁或 asyncio 锁
 LockType = Union[ProcessLock, asyncio.Lock]
 
-_is_multiprocess = None
-_workers = None
-_manager = None
+# --- 多进程基础设施 ---
+_is_multiprocess = None   # 是否为多进程模式
+_workers = None           # worker 数量
+_manager = None           # multiprocessing.Manager 实例
 
-# Global singleton data for multi-process keyed locks
-_lock_registry: Optional[Dict[str, mp.synchronize.Lock]] = None
-_lock_registry_count: Optional[Dict[str, int]] = None
-_lock_cleanup_data: Optional[Dict[str, time.time]] = None
-_registry_guard = None
-# Timeout for keyed locks in seconds (Default 300)
+# --- 键控锁注册表（多进程模式） ---
+# 键控锁：为每个键（如文档 ID）创建独立的锁
+_lock_registry: Optional[Dict[str, mp.synchronize.Lock]] = None      # 键 → 锁
+_lock_registry_count: Optional[Dict[str, int]] = None                # 键 → 引用计数
+_lock_cleanup_data: Optional[Dict[str, time.time]] = None            # 键 → 清理时间
+_registry_guard = None    # 注册表保护锁
+
+# 键控锁超时时间（秒），默认 300 秒后清理
 CLEANUP_KEYED_LOCKS_AFTER_SECONDS = 300
-# Cleanup pending list threshold for triggering cleanup (Default 500)
+# 触发清理的待处理列表阈值，默认 500
 CLEANUP_THRESHOLD = 500
-# Minimum interval between cleanup operations in seconds (Default 30)
+# 清理操作之间的最小间隔（秒），默认 30 秒
 MIN_CLEANUP_INTERVAL_SECONDS = 30
-# Track the earliest cleanup time for efficient cleanup triggering (multiprocess locks only)
+# 跟踪最早的清理时间（用于高效触发清理）
 _earliest_mp_cleanup_time: Optional[float] = None
-# Track the last cleanup time to enforce minimum interval (multiprocess locks only)
+# 跟踪上次清理时间（强制最小间隔）
 _last_mp_cleanup_time: Optional[float] = None
 
+# 初始化标志
 _initialized = None
 
-# Default workspace for backward compatibility
+# 默认工作区（向后兼容）
 _default_workspace: Optional[str] = None
 
-# shared data for storage across processes
-_shared_dicts: Optional[Dict[str, Any]] = None
-_init_flags: Optional[Dict[str, bool]] = None  # namespace -> initialized
-_update_flags: Optional[Dict[str, bool]] = None  # namespace -> updated
+# --- 跨进程共享数据 ---
+_shared_dicts: Optional[Dict[str, Any]] = None   # 共享字典（namespace → 数据）
+_init_flags: Optional[Dict[str, bool]] = None    # namespace → 是否已初始化
+_update_flags: Optional[Dict[str, bool]] = None  # namespace → 是否已更新
 
-# locks for mutex access
-_internal_lock: Optional[LockType] = None
-_data_init_lock: Optional[LockType] = None
-# Manager for all keyed locks
+# --- 互斥锁 ---
+_internal_lock: Optional[LockType] = None    # 内部操作锁
+_data_init_lock: Optional[LockType] = None   # 数据初始化锁
+# 所有键控锁的管理器
 _storage_keyed_lock: Optional["KeyedUnifiedLock"] = None
 
-# async locks for coroutine synchronization in multiprocess mode
+# 多进程模式下的协程同步锁
 _async_locks: Optional[Dict[str, asyncio.Lock]] = None
 
+# 调试：已获取的锁数量
 _debug_n_locks_acquired: int = 0
 
-# --- Cross-worker global concurrency gate + queue stats aggregation ---
-#
-# Read-only configuration set once by the FIRST initialize_share_data() call
-# (the gunicorn master, before fork — workers inherit it as a module global).
-# Later no-arg calls (e.g. LightRAG.__post_init__) hit the `_initialized`
-# guard and never overwrite it.
+# ==================== 跨 worker 全局并发门控 ====================
+# 由第一个 initialize_share_data() 调用设置（Gunicorn 主进程，fork 之前）
+# worker 继承它作为模块全局变量
 _global_concurrency_limits: Optional[Dict[str, int]] = None
 
-# Separator between the queue name and the per-pid suffix in queue-stats
-# namespace keys. \x1f (ASCII unit separator) cannot appear in queue names.
-# (Concurrency gate state needs no separator: one key per group.)
+# 队列统计命名空间键中的分隔符
+# \x1f（ASCII 单元分隔符）不会出现在队列名称中
 KEY_SEP = "\x1f"
 
+# 并发租约命名空间（跟踪哪些进程持有并发槽位）
 _CONCURRENCY_LEASE_NAMESPACE = "concurrency_leases"
+# 队列统计命名空间（各 worker 的队列状态）
 _QUEUE_STATS_NAMESPACE = "queue_stats"
 
-# Heartbeat / staleness parameters (module-level so tests can monkeypatch).
-_heartbeat_ttl: float = DEFAULT_GLOBAL_SLOT_HEARTBEAT_TTL
-_suspect_grace: float = DEFAULT_GLOBAL_SLOT_SUSPECT_GRACE
-_queue_stats_stale_ttl: float = DEFAULT_QUEUE_STATS_STALE_TTL
-_waiter_stale_ttl: float = DEFAULT_GLOBAL_SLOT_WAITER_STALE_TTL
+# 心跳/过期参数（模块级，方便测试时 monkeypatch）
+_heartbeat_ttl: float = DEFAULT_GLOBAL_SLOT_HEARTBEAT_TTL      # 心跳存活时间
+_suspect_grace: float = DEFAULT_GLOBAL_SLOT_SUSPECT_GRACE      # 可疑宽限期
+_queue_stats_stale_ttl: float = DEFAULT_QUEUE_STATS_STALE_TTL  # 队列统计过期时间
+_waiter_stale_ttl: float = DEFAULT_GLOBAL_SLOT_WAITER_STALE_TTL  # 等待者过期时间
 
-# Per-process cached namespace references (avoid the internal lock on every
-# publish). Reset by initialize_share_data()/finalize_share_data().
+# 每进程缓存的命名空间引用（避免每次发布都加内部锁）
 _lease_ns_cache: Optional[Dict[str, Any]] = None
 _queue_stats_ns_cache: Optional[Dict[str, Any]] = None
 
-# Rate limiting for acquire-failure warnings (fail-closed path).
-_ACQUIRE_FAILURE_LOG_INTERVAL = 30.0
-_last_acquire_failure_log: float = 0.0
+# 获取失败警告的速率限制
+_ACQUIRE_FAILURE_LOG_INTERVAL = 30.0  # 日志间隔（秒）
+_last_acquire_failure_log: float = 0.0  # 上次日志时间
 
 
 def get_final_namespace(namespace: str, workspace: str | None = None):
+    """获取完整的命名空间名称（工作区:命名空间）
+
+    【作用】
+    将工作区和命名空间组合成完整的键，用于数据隔离。
+    例如: workspace="proj1", namespace="pipeline_status"
+         → "proj1:pipeline_status"
+
+    参数:
+        namespace: 命名空间名称
+        workspace: 工作区名称（None 时使用默认工作区）
+
+    返回:
+        str: 完整的命名空间键
+
+    异常:
+        ValueError: 没有工作区时抛出
+    """
     global _default_workspace
+    # 如果没有指定工作区，使用默认工作区
     if workspace is None:
         workspace = _default_workspace
 
+    # 如果仍然没有工作区，报错
     if workspace is None:
         direct_log(
             f"Error: Invoke namespace operation without workspace, pid={os.getpid()}",
@@ -146,11 +204,16 @@ def get_final_namespace(namespace: str, workspace: str | None = None):
         )
         raise ValueError("Invoke namespace operation without workspace")
 
+    # 组合成 "workspace:namespace" 格式
     final_namespace = f"{workspace}:{namespace}" if workspace else f"{namespace}"
     return final_namespace
 
 
+# ==================== 调试辅助函数 ====================
+
+
 def inc_debug_n_locks_acquired():
+    """增加已获取锁的计数（仅调试模式）"""
     global _debug_n_locks_acquired
     if DEBUG_LOCKS:
         _debug_n_locks_acquired += 1
@@ -158,6 +221,7 @@ def inc_debug_n_locks_acquired():
 
 
 def dec_debug_n_locks_acquired():
+    """减少已获取锁的计数（仅调试模式）"""
     global _debug_n_locks_acquired
     if DEBUG_LOCKS:
         if _debug_n_locks_acquired > 0:
@@ -168,27 +232,48 @@ def dec_debug_n_locks_acquired():
 
 
 def get_debug_n_locks_acquired():
+    """获取当前已获取的锁数量"""
     global _debug_n_locks_acquired
     return _debug_n_locks_acquired
 
 
+# ==================== 统一锁类 ====================
+# 【什么是统一锁？】
+# LightRAG 可以在两种模式下运行：
+# 1. 单进程模式：使用 asyncio.Lock（协程锁）
+# 2. 多进程模式：使用 multiprocessing.Lock（进程锁）
+# UnifiedLock 提供统一的接口，让调用者不需要关心底层是哪种锁。
+
+
 class UnifiedLock(Generic[T]):
-    """Provide a unified lock interface type for asyncio.Lock and multiprocessing.Lock"""
+    """统一锁接口 —— 同时支持 asyncio.Lock 和 multiprocessing.Lock
+
+    【设计目的】
+    提供统一的 `async with lock:` 语法，
+    无论底层是协程锁还是进程锁。
+
+    【使用示例】
+    ```python
+    async with unified_lock:
+        # 临界区代码（同一时间只有一个协程/进程能执行）
+        shared_data["key"] = value
+    ```
+    """
 
     def __init__(
         self,
-        lock: Union[ProcessLock, asyncio.Lock],
-        is_async: bool,
-        name: str = "unnamed",
-        enable_logging: bool = True,
-        async_lock: Optional[asyncio.Lock] = None,
+        lock: Union[ProcessLock, asyncio.Lock],  # 底层锁对象
+        is_async: bool,                          # 是否为 asyncio 锁
+        name: str = "unnamed",                   # 锁名称（调试用）
+        enable_logging: bool = True,             # 是否记录日志
+        async_lock: Optional[asyncio.Lock] = None,  # 辅助协程锁（多进程模式）
     ):
-        self._lock = lock
-        self._is_async = is_async
-        self._pid = os.getpid()  # for debug only
-        self._name = name  # for debug only
-        self._enable_logging = enable_logging  # for debug only
-        self._async_lock = async_lock  # auxiliary lock for coroutine synchronization
+        self._lock = lock              # 底层锁
+        self._is_async = is_async      # 锁类型标志
+        self._pid = os.getpid()        # 进程 ID（调试用）
+        self._name = name              # 锁名称（调试用）
+        self._enable_logging = enable_logging  # 日志开关
+        self._async_lock = async_lock  # 辅助协程锁（用于多进程模式下的协程同步）
 
     async def _acquire_mp_lock_in_executor(self) -> None:
         """Acquire the multiprocess lock without blocking the event loop.

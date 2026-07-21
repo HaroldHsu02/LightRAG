@@ -1,53 +1,41 @@
 #!/usr/bin/env python3
-"""
-Qdrant Legacy Data Preparation Tool for LightRAG
+"""Qdrant 旧版数据准备工具
 
-This tool copies data from new collections to legacy collections for testing
-the data migration logic in setup_collection function.
+【文件作用】
+本文件是一个测试工具，用于将新版 Qdrant 集合的数据复制到旧版集合中。
+主要用于测试数据迁移逻辑（setup_collection 函数）。
 
-New Collections (with workspace_id):
-    - lightrag_vdb_chunks
-    - lightrag_vdb_entities
-    - lightrag_vdb_relationships
+【什么是新版/旧版集合？】
+- 新版集合：使用统一名称 + workspace_id 字段区分工作区
+  例如: lightrag_vdb_chunks（所有工作区共用一个集合）
+- 旧版集合：每个工作区一个独立集合
+  例如: space1_chunks, space2_chunks
 
-Legacy Collections (without workspace_id, dynamically named as {workspace}_{suffix}):
-    - {workspace}_chunks (e.g., space1_chunks)
-    - {workspace}_entities (e.g., space1_entities)
-    - {workspace}_relationships (e.g., space1_relationships)
+【工具流程】
+1. 从新版集合中按 workspace_id 过滤数据
+2. 验证工作区数据是否存在
+3. 移除 workspace_id 字段（模拟旧版格式）
+4. 复制到旧版集合中
 
-The tool:
-    1. Filters source data by workspace_id
-    2. Verifies workspace data exists before creating legacy collections
-    3. Removes workspace_id field to simulate legacy data format
-    4. Copies only the specified workspace's data to legacy collections
-
-Usage:
+【使用方法】
     python -m lightrag.tools.prepare_qdrant_legacy_data
-    # or
-    python lightrag/tools/prepare_qdrant_legacy_data.py
-
-    # Specify custom workspace
     python -m lightrag.tools.prepare_qdrant_legacy_data --workspace space1
-
-    # Process specific collection types only
     python -m lightrag.tools.prepare_qdrant_legacy_data --types chunks,entities
-
-    # Dry run (preview only, no actual changes)
-    python -m lightrag.tools.prepare_qdrant_legacy_data --dry-run
+    python -m lightrag.tools.prepare_qdrant_legacy_data --dry-run  # 只预览不执行
 """
 
-import argparse
-import asyncio
-import configparser
-import os
-import sys
-import time
-from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+import argparse    # 命令行参数解析
+import asyncio     # 异步编程库
+import configparser  # 配置文件解析（config.ini）
+import os          # 操作系统接口
+import sys         # 系统模块
+import time        # 时间模块
+from dataclasses import dataclass, field  # 数据类
+from typing import Any, Dict, List, Optional  # 类型提示
 
-import pipmaster as pm
-from dotenv import load_dotenv
-from qdrant_client import QdrantClient, models  # type: ignore
+import pipmaster as pm  # 动态库安装管理器
+from dotenv import load_dotenv  # 加载 .env 环境变量
+from qdrant_client import QdrantClient, models  # Qdrant 向量数据库客户端
 
 # Add project root to path for imports
 sys.path.insert(

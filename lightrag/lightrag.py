@@ -1,88 +1,166 @@
+"""
+LightRAG 核心模块 - 主协调器类
+
+【文件作用】
+这是 LightRAG 框架最核心的文件，定义了 LightRAG 主类。
+LightRAG 是一个基于知识图谱的 RAG（检索增强生成）框架，
+它从文档中提取实体和关系，构建知识图谱，然后利用多种检索模式进行智能问答。
+
+【什么是 RAG（检索增强生成）？】
+RAG = Retrieval-Augmented Generation，即"检索增强生成"。
+普通的大语言模型（如 GPT）只能根据训练时学到的知识回答问题。
+RAG 技术让模型在回答前先"检索"相关文档，然后基于检索到的内容生成答案，
+这样就能回答关于私有数据/最新信息的问题。
+
+【什么是知识图谱？】
+知识图谱是一种用"节点"（实体）和"边"（关系）表示知识的图结构。
+例如：(北京) --[是首都]--> (中国)
+LightRAG 自动从文档中提取这样的实体和关系，构建知识图谱。
+
+【类继承结构】
+LightRAG 类由多个 Mixin（混入类）组合而成：
+LightRAG → _RoleLLMMixin → _StorageMigrationMixin → _PipelineMixin → object
+- _RoleLLMMixin: 管理不同角色的 LLM 配置（如提取用、查询用、摘要用）
+- _StorageMigrationMixin: 处理数据格式迁移
+- _PipelineMixin: 文档处理管道（解析、分块、入队）
+"""
+
+# 【from __future__ import annotations】
+# 这行代码启用"延迟注解求值"功能。
+# 效果：在类型提示中可以使用尚未定义的类名（前向引用），
+# 而不需要用引号包裹。例如可以写 def f(x: LightRAG) 而不是 def f(x: 'LightRAG')
 from __future__ import annotations
 
+# 导入 traceback 模块 - 用于获取和打印异常堆栈跟踪信息（错误发生的详细调用链）
 import traceback
+# 导入 asyncio 模块 - Python 的异步编程核心库
+# 【什么是异步编程？】
+# 普通（同步）代码：执行到网络请求时会"卡住"等待，期间什么都不能做。
+# 异步代码：遇到网络请求时先"挂起"，去处理其他任务，等请求完成后再回来继续。
+# 这样可以同时处理大量 I/O 操作（如同时向多个 LLM 发送请求），大幅提升效率。
 import asyncio
+# 导入 os 模块 - 用于操作系统相关功能（如读取环境变量、创建目录、检查文件是否存在）
 import os
+# 导入 time 模块 - 用于时间相关操作（如计算代码执行耗时）
 import time
+# 导入 warnings 模块 - 用于向用户发出弃用警告（某些功能即将被移除）
 import warnings
+# 从 copy 模块导入 deepcopy 函数 - 创建对象的"深度副本"（完全独立的复制品）
+# 【深拷贝 vs 浅拷贝】
+# 浅拷贝：只复制最外层，内部嵌套对象仍然共享引用
+# 深拷贝：递归复制所有层级，完全独立，修改副本不影响原始对象
 from copy import deepcopy
 
+# 尝试导入 httpx 库（一个现代的 HTTP 客户端库，用于发送网络请求）
+# 使用 try/except 是因为 httpx 是可选依赖，如果用户没安装也不会报错
 try:
     import httpx
 except Exception:  # pragma: no cover - optional dependency
-    httpx = None
+    httpx = None  # 如果导入失败，设为 None，后续代码会检查是否可用
+# 从 dataclasses 模块导入多个工具：
+# - InitVar: 声明"仅在初始化时使用的变量"（不会成为实例属性）
+# - asdict: 将 dataclass 实例转换为字典
+# - dataclass: 装饰器，自动生成 __init__、__repr__ 等方法
+#   【什么是 dataclass？】
+#   dataclass 是 Python 3.7+ 的语法糖，用简单的类变量声明自动生成构造函数。
+#   不需要手写 self.xxx = xxx，只需声明字段名和类型即可。
+# - field: 为 dataclass 字段提供额外配置（如默认值工厂）
+# - replace: 基于现有实例创建新实例，只修改指定字段
 from dataclasses import InitVar, asdict, dataclass, field, replace
+# 导入日期时间工具：datetime（日期时间对象）、timezone（时区信息）
 from datetime import datetime, timezone
+# 导入 partial（偏函数）- 用于"预填充"函数的部分参数，生成新函数
+# 例如：partial(add, 1) 生成一个新函数，调用时只需传第二个参数
 from functools import partial
+# 从 typing 模块导入类型提示工具：
+# 【什么是类型提示？】
+# 类型提示是 Python 3.5+ 引入的注解语法，用于标明变量/参数/返回值的预期类型。
+# 它不会在运行时强制检查，但能帮助 IDE 提供代码补全和错误检测。
 from typing import (
-    Any,
-    AsyncIterator,
-    Awaitable,
-    Callable,
-    Coroutine,
-    Iterator,
-    TypeVar,
-    cast,
-    final,
-    Literal,
-    Mapping,
-    Optional,
-    List,
-    Dict,
-    Union,
+    Any,           # 表示"任意类型"
+    AsyncIterator, # 异步迭代器（可以用 async for 遍历的对象）
+    Awaitable,     # 可等待对象（可以用 await 等待的对象）
+    Callable,      # 可调用对象（函数、方法等）
+    Coroutine,     # 协程对象（async def 函数的返回值）
+    Iterator,      # 同步迭代器（可以用 for 遍历的对象）
+    TypeVar,       # 类型变量（用于泛型编程）
+    cast,          # 类型转换（仅用于类型检查器，运行时无效）
+    final,         # 装饰器，标记类不可被继承
+    Literal,       # 字面量类型（值只能是列出的几个选项之一）
+    Mapping,       # 映射类型（如字典 dict）
+    Optional,      # 可选类型（值可以是指定类型或 None）
+    List,          # 列表类型
+    Dict,          # 字典类型
+    Union,         # 联合类型（值可以是多种类型之一）
 )
+# 从 lightrag.prompt 模块导入提示词相关工具：
+# - PROMPTS: 包含所有预定义提示词模板的字典（用于指导 LLM 执行各种任务）
+# - get_default_entity_extraction_prompt_profile: 获取默认的实体提取提示词配置
+# - resolve_entity_extraction_prompt_profile: 解析并确定最终使用的实体提取提示词配置
+# - validate_entity_extraction_prompt_profile_for_mode: 验证提示词配置是否兼容当前模式（JSON/文本）
 from lightrag.prompt import (
     PROMPTS,
     get_default_entity_extraction_prompt_profile,
     resolve_entity_extraction_prompt_profile,
     validate_entity_extraction_prompt_profile_for_mode,
 )
+# 从 lightrag.constants 模块导入各种默认配置常量：
+# 这些常量定义了系统的各种默认参数值，用户可以通过环境变量覆盖它们
 from lightrag.constants import (
-    DEFAULT_CHUNK_P_SIZE,
-    DEFAULT_MAX_GLEANING,
-    DEFAULT_MAX_EXTRACTION_RECORDS,
-    DEFAULT_MAX_EXTRACTION_ENTITIES,
-    DEFAULT_FORCE_LLM_SUMMARY_ON_MERGE,
-    DEFAULT_TOP_K,
-    DEFAULT_CHUNK_TOP_K,
-    DEFAULT_MAX_ENTITY_TOKENS,
-    DEFAULT_MAX_RELATION_TOKENS,
-    DEFAULT_MAX_TOTAL_TOKENS,
-    DEFAULT_SUMMARY_PRIORITY,
-    DEFAULT_COSINE_THRESHOLD,
-    DEFAULT_RELATED_CHUNK_NUMBER,
-    DEFAULT_KG_CHUNK_PICK_METHOD,
-    DEFAULT_MIN_RERANK_SCORE,
-    DEFAULT_SUMMARY_MAX_TOKENS,
-    DEFAULT_SUMMARY_CONTEXT_SIZE,
-    DEFAULT_SUMMARY_LENGTH_RECOMMENDED,
-    DEFAULT_MAX_ASYNC,
-    DEFAULT_MAX_PARALLEL_INSERT,
-    DEFAULT_MAX_GRAPH_NODES,
-    DEFAULT_MAX_SOURCE_IDS_PER_ENTITY,
-    DEFAULT_MAX_SOURCE_IDS_PER_RELATION,
-    DEFAULT_SUMMARY_LANGUAGE,
-    DEFAULT_LLM_TIMEOUT,
-    DEFAULT_EMBEDDING_TIMEOUT,
-    DEFAULT_RERANK_TIMEOUT,
-    DEFAULT_SOURCE_IDS_LIMIT_METHOD,
-    DEFAULT_MAX_FILE_PATHS,
-    DEFAULT_MAX_PARALLEL_ANALYZE,
-    DEFAULT_MAX_PARALLEL_PARSE_NATIVE,
-    DEFAULT_MAX_PARALLEL_PARSE_MINERU,
-    DEFAULT_MAX_PARALLEL_PARSE_DOCLING,
-    DEFAULT_QUEUE_SIZE_PARSE,
-    DEFAULT_QUEUE_SIZE_ANALYZE,
-    DEFAULT_QUEUE_SIZE_INSERT,
-    DEFAULT_FILE_PATH_MORE_PLACEHOLDER,
+    DEFAULT_CHUNK_P_SIZE,              # 段落语义分块的默认 token 大小
+    DEFAULT_MAX_GLEANING,              # 实体提取的最大"拾遗"次数（对模糊内容多次尝试提取）
+    DEFAULT_MAX_EXTRACTION_RECORDS,    # 每次 LLM 响应的最大实体+关系记录数
+    DEFAULT_MAX_EXTRACTION_ENTITIES,   # 每次 LLM 响应的最大实体数
+    DEFAULT_FORCE_LLM_SUMMARY_ON_MERGE, # 合并实体时强制使用 LLM 生成摘要的阈值
+    DEFAULT_TOP_K,                     # 查询时检索的实体/关系数量
+    DEFAULT_CHUNK_TOP_K,               # 查询时检索的文本块数量
+    DEFAULT_MAX_ENTITY_TOKENS,         # 上下文中实体信息的最大 token 数
+    DEFAULT_MAX_RELATION_TOKENS,       # 上下文中关系信息的最大 token 数
+    DEFAULT_MAX_TOTAL_TOKENS,          # 上下文的最大总 token 数
+    DEFAULT_SUMMARY_PRIORITY,          # 摘要生成的优先级
+    DEFAULT_COSINE_THRESHOLD,          # 余弦相似度阈值（向量检索的最低相似度要求）
+    DEFAULT_RELATED_CHUNK_NUMBER,      # 从单个实体/关系获取的相关文本块数量
+    DEFAULT_KG_CHUNK_PICK_METHOD,      # 知识图谱文本块选择方法（按权重/按向量相似度）
+    DEFAULT_MIN_RERANK_SCORE,          # 重排序的最低分数阈值
+    DEFAULT_SUMMARY_MAX_TOKENS,        # 实体/关系描述的最大 token 数
+    DEFAULT_SUMMARY_CONTEXT_SIZE,      # 每次 LLM 响应的最大 token 数
+    DEFAULT_SUMMARY_LENGTH_RECOMMENDED, # LLM 摘要输出的推荐长度
+    DEFAULT_MAX_ASYNC,                 # 最大并发异步调用数
+    DEFAULT_MAX_PARALLEL_INSERT,       # 最大并行插入数
+    DEFAULT_MAX_GRAPH_NODES,           # 知识图谱查询返回的最大节点数
+    DEFAULT_MAX_SOURCE_IDS_PER_ENTITY, # 每个实体的最大来源文本块 ID 数
+    DEFAULT_MAX_SOURCE_IDS_PER_RELATION, # 每个关系的最大来源文本块 ID 数
+    DEFAULT_SUMMARY_LANGUAGE,          # 摘要生成的默认语言
+    DEFAULT_LLM_TIMEOUT,               # LLM 请求超时时间（秒）
+    DEFAULT_EMBEDDING_TIMEOUT,         # 嵌入请求超时时间（秒）
+    DEFAULT_RERANK_TIMEOUT,            # 重排序请求超时时间（秒）
+    DEFAULT_SOURCE_IDS_LIMIT_METHOD,   # 来源 ID 限制策略（保留旧的/先入先出）
+    DEFAULT_MAX_FILE_PATHS,            # 实体/关系中存储的最大文件路径数
+    DEFAULT_MAX_PARALLEL_ANALYZE,      # 多模态分析的最大并行数
+    DEFAULT_MAX_PARALLEL_PARSE_NATIVE, # 原生解析器的最大并行数
+    DEFAULT_MAX_PARALLEL_PARSE_MINERU, # MinerU 解析器的最大并行数
+    DEFAULT_MAX_PARALLEL_PARSE_DOCLING, # Docling 解析器的最大并行数
+    DEFAULT_QUEUE_SIZE_PARSE,          # 解析队列大小
+    DEFAULT_QUEUE_SIZE_ANALYZE,        # 分析队列大小
+    DEFAULT_QUEUE_SIZE_INSERT,         # 插入队列大小
+    DEFAULT_FILE_PATH_MORE_PLACEHOLDER, # 文件路径超出限制时的占位符文本
 )
+# 导入环境变量读取工具 - 从环境变量中获取配置值，支持类型转换和默认值
 from lightrag.utils import get_env_value
 
+# 从知识图谱存储模块导入存储实现验证函数
+# 用于检查用户配置的存储后端名称是否合法
 from lightrag.kg import (
     verify_storage_implementation,
 )
 
 
+# 从共享存储模块导入命名空间管理工具：
+# - get_namespace_data: 获取指定命名空间的共享数据
+# - get_default_workspace: 获取默认工作空间名称
+# - set_default_workspace: 设置默认工作空间
+# - get_namespace_lock: 获取命名空间级别的异步锁（防止并发冲突）
+# - get_storage_keyed_lock: 获取基于键的存储锁
 from lightrag.kg.shared_storage import (
     get_namespace_data,
     get_default_workspace,
@@ -91,57 +169,86 @@ from lightrag.kg.shared_storage import (
     get_storage_keyed_lock,
 )
 
+# 从基础模块导入抽象基类和核心数据结构：
+# 【什么是抽象基类（ABC）？】
+# 抽象基类定义了"接口规范"——子类必须实现哪些方法。
+# 就像"合同"一样，规定了存储后端必须提供哪些功能。
 from lightrag.base import (
-    BaseGraphStorage,
-    BaseKVStorage,
-    BaseVectorStorage,
-    DocProcessingStatus,
-    DocStatus,
-    DocStatusStorage,
-    QueryParam,
-    StorageNameSpace,
-    StoragesStatus,
-    DeletionResult,
-    OllamaServerInfos,
-    QueryResult,
+    BaseGraphStorage,      # 图存储抽象基类（存储知识图谱的节点和边）
+    BaseKVStorage,         # 键值存储抽象基类（存储文档、文本块、缓存等）
+    BaseVectorStorage,     # 向量存储抽象基类（存储嵌入向量，用于相似度搜索）
+    DocProcessingStatus,   # 文档处理状态枚举（PENDING/PROCESSING/PROCESSED/FAILED）
+    DocStatus,             # 文档状态数据类
+    DocStatusStorage,      # 文档状态存储抽象基类
+    QueryParam,            # 查询参数数据类（包含查询模式、top_k 等配置）
+    StorageNameSpace,      # 存储命名空间接口（提供 index_done_callback 等方法）
+    StoragesStatus,        # 存储状态枚举（NOT_CREATED/CREATED/INITIALIZED/FINALIZED）
+    DeletionResult,        # 删除操作结果数据类
+    OllamaServerInfos,     # Ollama 服务器信息配置
+    QueryResult,           # 查询结果数据类
 )
+# 导入命名空间常量 - 定义了各种存储的命名空间名称（如 "kv_store_full_docs" 等）
 from lightrag.namespace import NameSpace
+# 导入默认的文本分块函数 - 按 token 数量将长文本切分成小块
 from lightrag.chunker import chunking_by_token_size
+# 从 operate 模块导入核心操作函数：
+# - extract_entities: 从文本块中提取实体和关系（调用 LLM）
+# - kg_query: 基于知识图谱的查询（local/global/hybrid/mix 模式）
+# - naive_query: 纯向量检索查询（不使用知识图谱）
+# - rebuild_knowledge_from_chunks: 从文本块重建知识图谱
 from lightrag.operate import (
     extract_entities,
     kg_query,
     naive_query,
     rebuild_knowledge_from_chunks,
 )
+# 导入文档文件路径规范化工具
 from lightrag.utils_pipeline import normalize_document_file_path
+# 导入图字段分隔符常量（用于分隔实体名称、描述等字段）
 from lightrag.constants import GRAPH_FIELD_SEP
+# 导入索引刷新错误异常类（存储写入失败时抛出）
 from lightrag.exceptions import IndexFlushError
+# 从工具模块导入各种实用函数：
 from lightrag.utils import (
-    Tokenizer,
-    TiktokenTokenizer,
-    EmbeddingFunc,
-    always_get_an_event_loop,
-    compute_mdhash_id,
-    priority_limit_async_func_call,
-    sanitize_text_for_encoding,
-    check_storage_env_vars,
-    generate_track_id,
-    convert_to_user_format,
-    logger,
-    make_relation_vdb_ids,
-    subtract_source_ids,
-    make_relation_chunk_key,
-    normalize_source_ids_limit_method,
-    normalize_string_list,
+    Tokenizer,                    # 分词器抽象基类（将文本转换为 token 序列）
+    TiktokenTokenizer,            # 基于 tiktoken 的分词器实现（OpenAI 的分词库）
+    EmbeddingFunc,                # 嵌入函数包装类（包含函数、维度、最大 token 等属性）
+    always_get_an_event_loop,     # 获取或创建事件循环（异步编程的基础设施）
+    compute_mdhash_id,            # 计算文本的 MD5 哈希 ID（用于生成唯一标识符）
+    priority_limit_async_func_call, # 优先级限流装饰器（控制并发调用数量）
+    sanitize_text_for_encoding,   # 清理文本中的非法字符（防止编码错误）
+    check_storage_env_vars,       # 检查存储后端所需的环境变量是否已配置
+    generate_track_id,            # 生成跟踪 ID（用于监控文档处理进度）
+    convert_to_user_format,       # 将内部数据格式转换为用户友好格式
+    logger,                       # 全局日志记录器（代替 print 输出）
+    make_relation_vdb_ids,        # 生成关系的向量数据库 ID
+    subtract_source_ids,          # 从来源 ID 集合中减去指定 ID
+    make_relation_chunk_key,      # 生成关系-文本块关联的键
+    normalize_source_ids_limit_method, # 规范化来源 ID 限制方法
+    normalize_string_list,        # 规范化字符串列表
 )
+# 导入知识图谱数据类型（包含节点和边的结构化数据）
 from lightrag.types import KnowledgeGraph
+# 导入 dotenv 库的 load_dotenv 函数 - 从 .env 文件加载环境变量
 from dotenv import load_dotenv
+# 导入文档处理管道 Mixin（包含文档解析、分块、入队等逻辑）
 from lightrag.pipeline import _PipelineMixin
+# 导入存储工厂函数 - 根据名称获取对应的存储类
 from lightrag.kg.factory import get_storage_class
+# 导入附加参数相关工具：
+# - ObservableAddonParams: 可观察的附加参数字典（修改时自动触发回调）
+# - normalize_addon_params: 规范化附加参数（填充默认值）
 from lightrag.addon_params import (
     ObservableAddonParams,
     normalize_addon_params,
 )
+# 导入 LLM 角色管理相关工具：
+# - ROLE_NAMES: 所有角色名称的集合（如 "default", "extract", "query", "summary" 等）
+# - ROLES: 角色规格列表（包含每个角色的名称、环境前缀等信息）
+# - RoleLLMConfig: 角色 LLM 配置数据类
+# - RoleSpec: 角色规格数据类
+# - _RoleLLMMixin: 角色 LLM 管理 Mixin（提供角色配置、重建等功能）
+# - _RoleLLMState: 角色 LLM 运行时状态
 from lightrag.llm_roles import (
     ROLE_NAMES,
     ROLES,
@@ -151,13 +258,18 @@ from lightrag.llm_roles import (
     _RoleLLMMixin,
     _RoleLLMState,
 )
+# 导入存储迁移 Mixin（处理旧版本数据格式到新版本的转换）
 from lightrag.storage_migrations import _StorageMigrationMixin
 
-# use the .env that is inside the current folder
-# allows to use different .env file for each lightrag instance
-# the OS environment variables take precedence over the .env file
+# 加载当前目录下的 .env 文件中的环境变量
+# override=False 表示如果操作系统已经设置了同名环境变量，则不覆盖（系统变量优先）
+# 这样每个 LightRAG 实例可以有自己的 .env 配置文件
 load_dotenv(dotenv_path=".env", override=False)
 
+# 定义一个类型变量，用于泛型函数 _run_sync 的返回值类型推断
+# 【什么是 TypeVar（类型变量）？】
+# TypeVar 用于泛型编程，让函数可以处理任意类型并保持类型信息。
+# 例如 _run_sync 的返回值类型与传入的协程返回值类型一致。
 _SyncResultT = TypeVar("_SyncResultT")
 
 
@@ -168,70 +280,40 @@ def _run_sync(
     async_name: str,
     owning_loop: Optional[asyncio.AbstractEventLoop] = None,
 ) -> _SyncResultT:
-    """Drive an async coroutine to completion from a synchronous wrapper.
+    """从同步包装器中驱动异步协程执行完成。
 
-    The synchronous wrappers (``insert``, ``query``, ``delete_by_entity``,
-    …) all share the same shape: acquire an event loop and call
-    ``loop.run_until_complete()``.  That call is only valid when the current
-    thread has **no** running loop *and* the loop it ends up driving is the
-    same one the instance's storages were initialized on.  Two misuse modes
-    break this, and both have the same fix — use the ``a*`` coroutine from
-    async code:
+    【函数作用】
+    LightRAG 的核心方法都是异步的（如 ainsert、aquery），
+    但为了兼容不使用异步的简单脚本，提供了同步版本（如 insert、query）。
+    这个函数就是同步版本和异步版本之间的"桥梁"。
 
-    * **Same thread, inside a running loop** (e.g. directly inside an
-      ``async def`` / FastAPI handler): ``run_until_complete()`` would raise
-      ``RuntimeError: This event loop is already running``.  Detected up front
-      via :func:`asyncio.get_running_loop`.
-    * **A different — but still alive — loop than the storages bound to**
-      (e.g. ``loop.run_in_executor(None, rag.insert, …)`` runs the wrapper on a
-      pool thread that spins up a fresh loop while the app's loop keeps
-      running, or an asyncio loop runs on another thread): the shared
-      ``asyncio.Lock`` objects in ``lightrag.kg.shared_storage`` are bound to
-      ``owning_loop``, so acquiring them from a second loop raises
-      ``RuntimeError: <Lock> is bound to a different event loop`` or stalls on
-      a callback scheduled on an idle loop.  Detected by comparing the loop we
-      are about to drive against ``owning_loop``.
+    【工作原理】
+    1. 检查当前是否已在异步事件循环中（如果是则报错，因为不能嵌套）
+    2. 获取或创建一个事件循环
+    3. 用 loop.run_until_complete() 执行异步协程并等待结果
 
-    The cross-loop check only fires while ``owning_loop`` is still **open**.  A
-    *closed* ``owning_loop`` means the loop the storages were initialized on is
-    gone — e.g. the common ``rag = asyncio.run(initialize_rag())`` pattern,
-    where ``asyncio.run`` closes the loop after ``initialize_storages()`` — so
-    there is no live loop to clash with.  We let those calls through to run on a
-    fresh loop, preserving the long-standing behavior (any lock still bound to
-    the closed loop is handled by ``asyncio.Lock`` itself, exactly as before).
+    【参数说明】
+    - coro_factory: 一个无参函数，调用后返回要执行的协程对象
+      （使用工厂模式是为了延迟创建协程，避免在检查失败时留下未等待的协程）
+    - sync_name: 同步方法名称（用于错误提示，如 "insert"）
+    - async_name: 对应的异步方法名称（用于错误提示，如 "ainsert"）
+    - owning_loop: 存储初始化时绑定的事件循环（用于跨循环检测）
 
-    These synchronous wrappers are compatibility conveniences for simple,
-    single-threaded scripts. SDK integrations, async applications, and
-    concurrent workloads should prefer the ``a*`` coroutine APIs. The wrappers
-    are not cross-thread-safe entry points for concurrent calls against the same
-    ``LightRAG`` instance; callers that must invoke them from multiple threads
-    need to serialize access externally or route work through one event loop.
+    【返回值】
+    返回异步协程的执行结果。
 
-    The coroutine is created lazily via ``coro_factory`` so neither guard ever
-    leaves an un-awaited coroutine behind when it raises.
-
-    Args:
-        coro_factory: Zero-arg callable returning the coroutine to run.
-        sync_name: Name of the sync wrapper, used in the error message.
-        async_name: Name of the async method to recommend instead.
-        owning_loop: The loop the instance's storages were initialized on
-            (``LightRAG._owning_loop``). ``None`` when storages have not been
-            initialized yet, or closed, in which case the cross-loop check is
-            skipped.
-
-    Returns:
-        The result of awaiting the coroutine.
-
-    Raises:
-        RuntimeError: if called from within a running asyncio event loop, or
-            from a different loop while the loop the storages were bound to is
-            still open.
+    【可能抛出的异常】
+    - RuntimeError: 如果在已运行的事件循环中调用，或从不同的事件循环调用
     """
+
+    # 第一步：检查当前线程是否已有运行中的事件循环
+    # asyncio.get_running_loop() 在没有运行循环时会抛出 RuntimeError
     try:
         asyncio.get_running_loop()
     except RuntimeError:
-        pass  # No running loop on this thread — safe to drive our own.
+        pass  # 没有运行中的循环 — 可以安全地驱动我们自己的循环
     else:
+        # 如果已经有运行中的循环，则报错（不能嵌套调用 run_until_complete）
         raise RuntimeError(
             f"{sync_name}() cannot be called from within a running asyncio "
             f"event loop. Synchronous wrappers internally call "
@@ -239,7 +321,10 @@ def _run_sync(
             f"already running on this thread. "
             f"Use `await {async_name}(...)` from async code instead."
         )
+    # 第二步：获取或创建一个事件循环
     loop = always_get_an_event_loop()
+    # 第三步：检查是否从不同的事件循环调用（跨循环检测）
+    # 如果存储绑定的循环仍然打开，且当前要用的循环不是同一个，则报错
     if (
         owning_loop is not None
         and not owning_loop.is_closed()
@@ -255,100 +340,159 @@ def _run_sync(
             f"event loop' or stall. "
             f"Use `await {async_name}(...)` on the original loop instead."
         )
+    # 第四步：执行协程并等待完成，返回结果
+    # coro_factory() 创建协程对象，run_until_complete() 驱动它执行到结束
     return loop.run_until_complete(coro_factory())
 
 
+# ==================== LightRAG 主类定义 ====================
+# 【装饰器说明】
+# @final: 标记这个类不能被继承（不允许创建子类）
+# @dataclass: 自动生成 __init__、__repr__、__eq__ 等方法
+#   只需声明字段名和类型，不需要手写构造函数
+#
+# 【多重继承 / Mixin 模式】
+# LightRAG 继承了 3 个 Mixin 类，每个 Mixin 提供一组相关功能：
+# - _RoleLLMMixin: LLM 角色管理（不同任务用不同的 LLM 配置）
+# - _StorageMigrationMixin: 数据格式迁移（升级时转换旧数据）
+# - _PipelineMixin: 文档处理管道（解析、分块、入队、提取）
 @final
 @dataclass
 class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
-    """LightRAG: Simple and Fast Retrieval-Augmented Generation."""
+    """LightRAG: 简单快速的检索增强生成框架。
 
-    # Directory
-    # ---
+    【使用示例】
+    ```python
+    rag = LightRAG(
+        working_dir="./storage",
+        llm_model_func=gpt_4o_mini_complete,  # LLM 函数
+        embedding_func=openai_embed,           # 嵌入函数
+    )
+    await rag.initialize_storages()  # 必须调用！初始化存储
+    await rag.ainsert("你的文档内容")  # 插入文档
+    result = await rag.aquery("你的问题")  # 查询
+    ```
+    """
 
+    # ==================== 目录配置 ====================
+
+    # 工作目录：所有缓存、临时文件、存储数据的存放位置
+    # 默认值为 "./rag_storage"（当前目录下的 rag_storage 文件夹）
     working_dir: str = field(default="./rag_storage")
     """Directory where cache and temporary files are stored."""
 
-    # Storage
-    # ---
+    # ==================== 存储后端配置 ====================
+    # 【什么是存储后端？】
+    # LightRAG 支持多种存储引擎（如 JSON 文件、PostgreSQL、Neo4j 等）。
+    # 通过配置不同的存储后端名称，可以切换底层存储引擎。
 
+    # 键值存储后端名称（存储文档全文、文本块、LLM 缓存等）
+    # 默认使用 JSON 文件存储，生产环境可换成 PGKVStorage 等
     kv_storage: str = field(default="JsonKVStorage")
     """Storage backend for key-value data."""
 
+    # 向量存储后端名称（存储文本/实体/关系的嵌入向量，用于相似度搜索）
+    # 【什么是向量嵌入？】
+    # 将文本转换为一组数字（向量），语义相近的文本其向量也相近。
+    # 通过计算向量之间的距离（余弦相似度）可以找到语义最相近的内容。
     vector_storage: str = field(default="NanoVectorDBStorage")
     """Storage backend for vector embeddings."""
 
+    # 图存储后端名称（存储知识图谱的节点和边）
+    # 默认使用 NetworkX（纯 Python 内存图库），生产环境可用 Neo4JStorage
     graph_storage: str = field(default="NetworkXStorage")
     """Storage backend for knowledge graphs."""
 
+    # 文档状态存储后端名称（跟踪每个文档的处理进度：待处理/处理中/已完成/失败）
     doc_status_storage: str = field(default="JsonDocStatusStorage")
     """Storage type for tracking document processing statuses."""
 
-    # Workspace
-    # ---
+    # ==================== 工作空间配置 ====================
 
+    # 工作空间名称 - 用于数据隔离
+    # 同一个存储后端中，不同 workspace 的数据互不干扰
+    # 默认从环境变量 WORKSPACE 读取，如果没设置则为空字符串
     workspace: str = field(default_factory=lambda: os.getenv("WORKSPACE", ""))
     """Workspace for data isolation. Defaults to empty string if WORKSPACE environment variable is not set."""
 
-    # ---
+    # 已弃用的日志配置参数（请使用 utils.py 中的 setup_logger 代替）
     # TODO: Deprecated, use setup_logger in utils.py instead
     log_level: int | None = field(default=None)
     log_file_path: str | None = field(default=None)
 
-    # Query parameters
-    # ---
+    # ==================== 查询参数配置 ====================
+    # 这些参数控制查询时的检索行为，如检索多少条结果、上下文大小等
 
+    # 每次查询检索的实体/关系数量（从知识图谱中取多少个最相关的实体和关系）
+    # 值越大，提供给 LLM 的上下文越丰富，但 token 消耗也越多
     top_k: int = field(default=get_env_value("TOP_K", DEFAULT_TOP_K, int))
     """Number of entities/relations to retrieve for each query."""
 
+    # 上下文中最大文本块数量（检索多少个原始文本块提供给 LLM）
     chunk_top_k: int = field(
         default=get_env_value("CHUNK_TOP_K", DEFAULT_CHUNK_TOP_K, int)
     )
     """Maximum number of chunks in context."""
 
+    # 上下文中实体信息的最大 token 数（限制实体描述占用的空间）
     max_entity_tokens: int = field(
         default=get_env_value("MAX_ENTITY_TOKENS", DEFAULT_MAX_ENTITY_TOKENS, int)
     )
     """Maximum number of tokens for entity in context."""
 
+    # 上下文中关系信息的最大 token 数（限制关系描述占用的空间）
     max_relation_tokens: int = field(
         default=get_env_value("MAX_RELATION_TOKENS", DEFAULT_MAX_RELATION_TOKENS, int)
     )
     """Maximum number of tokens for relation in context."""
 
+    # 上下文的最大总 token 数（包括系统提示、实体、关系和文本块的总和）
+    # 这个值不能超过 LLM 的上下文窗口大小
     max_total_tokens: int = field(
         default=get_env_value("MAX_TOTAL_TOKENS", DEFAULT_MAX_TOTAL_TOKENS, int)
     )
     """Maximum total tokens in context (including system prompt, entities, relations and chunks)."""
 
+    # 余弦相似度阈值 - 向量检索时的最低相似度要求
+    # 只有相似度超过这个阈值的结果才会被返回（过滤不相关的结果）
     cosine_threshold: int = field(
         default=get_env_value("COSINE_THRESHOLD", DEFAULT_COSINE_THRESHOLD, int)
     )
     """Cosine threshold of vector DB retrieval for entities, relations and chunks."""
 
+    # 从单个实体或关系获取的相关文本块数量
     related_chunk_number: int = field(
         default=get_env_value("RELATED_CHUNK_NUMBER", DEFAULT_RELATED_CHUNK_NUMBER, int)
     )
     """Number of related chunks to grab from single entity or relation."""
 
+    # 知识图谱文本块选择方法：
+    # - 'WEIGHT': 按权重选择（根据实体/关系与文本块的关联强度）
+    # - 'VECTOR': 按向量相似度选择（用嵌入向量计算相似度）
     kg_chunk_pick_method: str = field(
         default=get_env_value("KG_CHUNK_PICK_METHOD", DEFAULT_KG_CHUNK_PICK_METHOD, str)
     )
     """Method for selecting text chunks: 'WEIGHT' for weight-based selection, 'VECTOR' for embedding similarity-based selection."""
 
+    # 是否在发送给 LLM 的文本块 JSON 中附加父级标题路径
+    # 例如："第一章 > 1.1 节 > 1.1.2 小节"，帮助 LLM 理解文本块的位置上下文
     enable_content_headings: bool = field(
         default_factory=lambda: get_env_value("ENABLE_CONTENT_HEADINGS", True, bool)
     )
     """Append each chunk's parent heading path as a `content_headings` field in the chunk JSON sent to the LLM."""
 
-    # Entity extraction
-    # ---
+    # ==================== 实体提取配置 ====================
+    # 这些参数控制从文档中提取实体和关系的行为
 
+    # 最大"拾遗"次数 - 对模糊内容多次尝试提取实体
+    # LLM 第一次可能漏掉一些实体，"拾遗"就是追问"还有没有遗漏的？"
     entity_extract_max_gleaning: int = field(
         default=get_env_value("MAX_GLEANING", DEFAULT_MAX_GLEANING, int)
     )
     """Maximum number of entity extraction attempts for ambiguous content."""
 
+    # 每次 LLM 响应中实体+关系记录的最大数量上限
+    # 防止 LLM 一次返回太多结果导致解析困难或内存溢出
     entity_extract_max_records: int = field(
         default=get_env_value(
             "MAX_EXTRACTION_RECORDS", DEFAULT_MAX_EXTRACTION_RECORDS, int
@@ -356,6 +500,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
     )
     """Per-response cap on total entity+relationship rows/records."""
 
+    # 每次 LLM 响应中实体记录的最大数量上限
     entity_extract_max_entities: int = field(
         default=get_env_value(
             "MAX_EXTRACTION_ENTITIES", DEFAULT_MAX_EXTRACTION_ENTITIES, int
@@ -363,15 +508,22 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
     )
     """Per-response cap on entity rows/objects."""
 
+    # 合并实体时强制使用 LLM 生成摘要的阈值
+    # 当同一实体的描述来源超过这个数量时，调用 LLM 生成统一摘要
     force_llm_summary_on_merge: int = field(
         default=get_env_value(
             "FORCE_LLM_SUMMARY_ON_MERGE", DEFAULT_FORCE_LLM_SUMMARY_ON_MERGE, int
         )
     )
 
-    # Text chunking
-    # ---
+    # ==================== 文本分块配置 ====================
+    # 【什么是文本分块？】
+    # 文档通常很长，不能直接发给 LLM（有 token 限制）。
+    # 分块就是把长文档切成多个小片段（chunk），每个片段可以独立处理。
+    # 分块策略影响检索质量：太大则不精确，太小则丢失上下文。
 
+    # 每个文本块的最大 token 数（分块时如果超过这个大小就会继续切分）
+    # None 表示使用 addon_params['chunker']['chunk_token_size'] 中的配置
     chunk_token_size: int | None = field(default=None)
     """Maximum number of tokens per text chunk when splitting documents.
 
@@ -383,6 +535,10 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
     back-filled from the resolved chunker config so legacy readers
     (``self.chunk_token_size``) keep working."""
 
+    # 相邻文本块之间的重叠 token 数
+    # 【为什么要重叠？】
+    # 如果一句话刚好被切在两个块的边界，重叠可以确保这句话在两个块中都完整存在，
+    # 避免丢失边界处的语义信息。
     chunk_overlap_token_size: int | None = field(default=None)
     """Number of overlapping tokens between consecutive text chunks (F-strategy semantics).
 
@@ -399,6 +555,8 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
     snapshots are persisted to ``full_docs[doc_id]['chunk_options']``
     at enqueue time."""
 
+    # 分词器实例 - 用于将文本转换为 token 序列（计算 token 数量）
+    # 如果为 None，会根据 tiktoken_model_name 自动创建 TiktokenTokenizer
     tokenizer: Optional[Tokenizer] = field(default=None)
     """
     A function that returns a Tokenizer instance.
@@ -406,19 +564,24 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
     If both are None, the default TiktokenTokenizer is used.
     """
 
+    # tiktoken 分词时使用的模型名称（不同模型的 token 化方式略有不同）
     tiktoken_model_name: str = field(default="gpt-4o-mini")
     """Model name used for tokenization when chunking text with tiktoken. Defaults to `gpt-4o-mini`."""
 
+    # 自定义分块函数 - 可以替换默认的分块逻辑
+    # 【什么是 Callable 类型？】
+    # Callable[[参数类型...], 返回类型] 表示一个函数类型。
+    # 这里的分块函数接受 6 个参数，返回文本块字典列表（或其异步版本）。
     chunking_func: Callable[
         [
-            Tokenizer,
-            str,
-            Optional[str],
-            bool,
-            int,
-            int,
+            Tokenizer,       # 分词器实例
+            str,             # 要分块的文本内容
+            Optional[str],   # 按哪个字符切分（None 表示按 token 数切分）
+            bool,            # 是否仅按指定字符切分
+            int,             # 重叠 token 数
+            int,             # 每块最大 token 数
         ],
-        Union[List[Dict[str, Any]], Awaitable[List[Dict[str, Any]]]],
+        Union[List[Dict[str, Any]], Awaitable[List[Dict[str, Any]]]],  # 返回值：同步或异步
     ] = field(default_factory=lambda: chunking_by_token_size)
     """
     Legacy chunking-function customization point. Synchronous or async.
@@ -472,28 +635,39 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
     Defaults to :func:`lightrag.chunker.chunking_by_token_size`.
     """
 
-    # Embedding
-    # ---
+    # ==================== 嵌入（Embedding）配置 ====================
+    # 【什么是嵌入（Embedding）？】
+    # 嵌入是将文本转换为一组数字（向量）的过程。
+    # 语义相近的文本，其向量在数学空间中也相近。
+    # 这是实现"语义搜索"的基础——不只看关键词是否匹配，而是理解含义是否相近。
 
+    # 嵌入函数 - 将文本转换为向量的函数（必须在使用前设置）
+    # 例如 OpenAI 的 text-embedding-3-small 模型
     embedding_func: EmbeddingFunc | None = field(default=None)
     """Function for computing text embeddings. Must be set before use."""
 
+    # 嵌入模型的 token 限制（自动从 embedding_func.max_token_size 获取）
+    # init=False 表示这个字段不通过构造函数传入，而是内部自动设置
     embedding_token_limit: int | None = field(default=None, init=False)
     """Token limit for embedding model. Set automatically from embedding_func.max_token_size in __post_init__."""
 
+    # 嵌入计算的批次大小（一次发送多少条文本给嵌入 API）
+    # 批次越大效率越高，但可能超过 API 限制
     embedding_batch_num: int = field(default=int(os.getenv("EMBEDDING_BATCH_NUM", 10)))
     """Batch size for embedding computations."""
 
+    # 嵌入函数的最大并发调用数（同时发送多少个嵌入请求）
     embedding_func_max_async: int = field(
         default=int(os.getenv("EMBEDDING_FUNC_MAX_ASYNC", 8))
     )
     """Maximum number of concurrent embedding function calls."""
 
+    # 嵌入缓存配置 - 避免对相同/相似文本重复计算嵌入向量（节省 API 调用费用）
     embedding_cache_config: dict[str, Any] = field(
         default_factory=lambda: {
-            "enabled": False,
-            "similarity_threshold": 0.95,
-            "use_llm_check": False,
+            "enabled": False,              # 是否启用缓存
+            "similarity_threshold": 0.95,  # 相似度达到多少时复用缓存（0.95 = 95% 相似）
+            "use_llm_check": False,        # 是否用 LLM 验证缓存的嵌入是否可用
         }
     )
     """Configuration for embedding cache.
@@ -502,16 +676,25 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
     - use_llm_check: If True, validates cached embeddings using an LLM.
     """
 
+    # 嵌入请求的默认超时时间（秒）- 超过这个时间没响应就放弃
     default_embedding_timeout: int = field(
         default=int(os.getenv("EMBEDDING_TIMEOUT", DEFAULT_EMBEDDING_TIMEOUT))
     )
 
-    # LLM Configuration
-    # ---
+    # ==================== LLM（大语言模型）配置 ====================
+    # 【什么是 LLM？】
+    # LLM = Large Language Model，大语言模型（如 GPT-4、Claude 等）。
+    # LightRAG 用 LLM 来：1) 从文档中提取实体和关系  2) 生成最终答案  3) 生成摘要
 
+    # LLM 模型函数 - 用于与大语言模型交互的函数（必须在使用前设置）
+    # 例如 gpt_4o_mini_complete、ollama_model_complete 等
     llm_model_func: Callable[..., object] | None = field(default=None)
     """Function for interacting with the large language model (LLM). Must be set before use."""
 
+    # 按角色配置的 LLM 覆盖设置
+    # 【什么是角色（Role）？】
+    # LightRAG 中不同的任务（提取、查询、摘要等）可以使用不同的 LLM 配置。
+    # 例如：提取用便宜的小模型，查询用强大的大模型。
     role_llm_configs: dict[str, RoleLLMConfig | dict[str, Any]] | None = field(
         default=None
     )
@@ -523,19 +706,23 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
     present in the dict are wrapped from the base ``llm_model_func`` and
     pick up ``{ROLE_PREFIX}_MAX_ASYNC_LLM`` env defaults."""
 
+    # LLM 模型名称（用于日志和缓存标识）
     llm_model_name: str = field(default="gpt-4o-mini")
     """Name of the LLM model used for generating responses."""
 
+    # 实体/关系描述的最大 token 数（摘要时的输出长度限制）
     summary_max_tokens: int = field(
         default=int(os.getenv("SUMMARY_MAX_TOKENS", DEFAULT_SUMMARY_MAX_TOKENS))
     )
     """Maximum tokens allowed for entity/relation description."""
 
+    # 每次 LLM 响应的最大 token 数（输入上下文大小限制）
     summary_context_size: int = field(
         default=int(os.getenv("SUMMARY_CONTEXT_SIZE", DEFAULT_SUMMARY_CONTEXT_SIZE))
     )
     """Maximum number of tokens allowed per LLM response."""
 
+    # LLM 摘要输出的推荐长度
     summary_length_recommended: int = field(
         default=int(
             os.getenv("SUMMARY_LENGTH_RECOMMENDED", DEFAULT_SUMMARY_LENGTH_RECOMMENDED)
@@ -543,6 +730,8 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
     )
     """Recommended length of LLM summary output."""
 
+    # LLM 的最大并发调用数（同时发送多少个请求给 LLM）
+    # 值越大处理越快，但可能触发 API 速率限制
     llm_model_max_async: int = field(
         default=int(
             os.getenv("MAX_ASYNC_LLM", os.getenv("MAX_ASYNC", DEFAULT_MAX_ASYNC))
@@ -550,13 +739,17 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
     )
     """Maximum number of concurrent LLM calls."""
 
+    # 传递给 LLM 函数的额外关键字参数（如 temperature、top_p 等）
     llm_model_kwargs: dict[str, Any] = field(default_factory=dict)
     """Additional keyword arguments passed to the LLM model function."""
 
+    # LLM 请求的默认超时时间（秒）
     default_llm_timeout: int = field(
         default=int(os.getenv("LLM_TIMEOUT", DEFAULT_LLM_TIMEOUT))
     )
 
+    # 实体提取是否使用 JSON 结构化输出（而不是基于分隔符的文本格式）
+    # JSON 模式更慢但提取质量更高，特别适合小模型
     entity_extraction_use_json: bool = field(
         default=os.getenv("ENTITY_EXTRACTION_USE_JSON", "false").lower() == "true"
     )
@@ -566,12 +759,17 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
     native capabilities. Other providers rely on JSON-formatted prompts with json_repair parsing.
     Default: False. Set ENTITY_EXTRACTION_USE_JSON=true in .env to enable."""
 
-    # Rerank Configuration
-    # ---
+    # ==================== 重排序（Rerank）配置 ====================
+    # 【什么是重排序？】
+    # 向量检索返回的结果可能不够精确。重排序用专门的模型对检索结果重新打分排序，
+    # 把最相关的结果排在前面，提高最终答案的质量。
 
+    # 重排序模型函数（可选）- 对检索结果进行二次排序
+    # 所有重排序配置（模型名、API 密钥、top_k 等）都应包含在这个函数中
     rerank_model_func: Callable[..., object] | None = field(default=None)
     """Function for reranking retrieved documents. All rerank configurations (model name, API keys, top_k, etc.) should be included in this function. Optional."""
 
+    # 重排序的最大并发调用数
     rerank_model_max_async: int = field(
         default=int(
             os.getenv(
@@ -584,6 +782,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
     Falls back to MAX_ASYNC_LLM when MAX_ASYNC_RERANK is unset
     (MAX_ASYNC is still accepted as a deprecated alias)."""
 
+    # 重排序请求的超时时间（秒）- 重排序比 LLM 生成快得多，所以超时时间更短
     default_rerank_timeout: int = field(
         default=int(os.getenv("RERANK_TIMEOUT", DEFAULT_RERANK_TIMEOUT))
     )
@@ -591,23 +790,28 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
     Independent from LLM_TIMEOUT since reranker calls are much shorter
     than full LLM generation."""
 
+    # 重排序最低分数阈值 - 低于这个分数的结果会被过滤掉
     min_rerank_score: float = field(
         default=get_env_value("MIN_RERANK_SCORE", DEFAULT_MIN_RERANK_SCORE, float)
     )
     """Minimum rerank score threshold for filtering chunks after reranking."""
 
-    # Storage
-    # ---
+    # ==================== 存储选项配置 ====================
 
+    # 向量数据库存储的额外参数（如相似度阈值等）
     vector_db_storage_cls_kwargs: dict[str, Any] = field(default_factory=dict)
     """Additional parameters for vector database storage."""
 
+    # 是否启用 LLM 响应缓存（避免相同问题重复调用 LLM，节省费用）
     enable_llm_cache: bool = field(default=True)
     """Enables caching for LLM responses to avoid redundant computations."""
 
+    # 是否为实体提取步骤启用缓存（减少重复提取的 LLM 调用成本）
     enable_llm_cache_for_entity_extract: bool = field(default=True)
     """If True, enables caching for entity extraction steps to reduce LLM costs."""
 
+    # VLM（视觉语言模型）多模态分析的主开关
+    # 启用后可以处理文档中的图片（如用 VLM 描述图片内容）
     vlm_process_enable: bool = field(
         default_factory=lambda: get_env_value("VLM_PROCESS_ENABLE", False, bool)
     )
@@ -618,14 +822,17 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
     support image inputs.
     """
 
-    # Extensions
-    # ---
+    # ==================== 扩展配置（并行处理和队列） ====================
+    # 这些参数控制文档处理的并发度，影响处理速度和资源占用
 
+    # 最大并行插入数（同时处理多少个文档的实体提取）
+    # 值越大处理越快，但占用更多内存和 API 配额
     max_parallel_insert: int = field(
         default=int(os.getenv("MAX_PARALLEL_INSERT", DEFAULT_MAX_PARALLEL_INSERT))
     )
     """Maximum number of parallel insert operations."""
 
+    # 原生解析器的最大并行数（同时解析多少个文件）
     max_parallel_parse_native: int = field(
         default=int(
             os.getenv(
@@ -633,6 +840,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             )
         )
     )
+    # MinerU 解析器的最大并行数（MinerU 是一个外部 PDF 解析服务）
     max_parallel_parse_mineru: int = field(
         default=int(
             os.getenv(
@@ -640,6 +848,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             )
         )
     )
+    # Docling 解析器的最大并行数（Docling 是另一个文档解析引擎）
     max_parallel_parse_docling: int = field(
         default=int(
             os.getenv(
@@ -647,26 +856,33 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             )
         )
     )
+    # 多模态分析的最大并行数（同时用 VLM 分析多少张图片）
     max_parallel_analyze: int = field(
         default=int(
             os.getenv("MAX_PARALLEL_ANALYZE", str(DEFAULT_MAX_PARALLEL_ANALYZE))
         )
     )
+    # 解析队列大小（等待解析的文档最多排队多少个）
     queue_size_parse: int = field(
         default=int(os.getenv("QUEUE_SIZE_PARSE", str(DEFAULT_QUEUE_SIZE_PARSE)))
     )
+    # 分析队列大小（等待 VLM 分析的项目最多排队多少个）
     queue_size_analyze: int = field(
         default=int(os.getenv("QUEUE_SIZE_ANALYZE", str(DEFAULT_QUEUE_SIZE_ANALYZE)))
     )
+    # 插入队列大小（等待实体提取的文档最多排队多少个）
     queue_size_insert: int = field(
         default=int(os.getenv("QUEUE_SIZE_INSERT", str(DEFAULT_QUEUE_SIZE_INSERT)))
     )
 
+    # 知识图谱查询返回的最大节点数（防止返回太多节点导致前端卡顿）
     max_graph_nodes: int = field(
         default=get_env_value("MAX_GRAPH_NODES", DEFAULT_MAX_GRAPH_NODES, int)
     )
     """Maximum number of graph nodes to return in knowledge graph queries."""
 
+    # 每个实体在图+向量库中保存的最大来源文本块 ID 数
+    # 来源 ID 记录了"这个实体是从哪些文本块中提取出来的"
     max_source_ids_per_entity: int = field(
         default=get_env_value(
             "MAX_SOURCE_IDS_PER_ENTITY", DEFAULT_MAX_SOURCE_IDS_PER_ENTITY, int
@@ -674,6 +890,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
     )
     """Maximum number of source (chunk) ids in entity Grpah + VDB."""
 
+    # 每个关系在图+向量库中保存的最大来源文本块 ID 数
     max_source_ids_per_relation: int = field(
         default=get_env_value(
             "MAX_SOURCE_IDS_PER_RELATION",
@@ -683,6 +900,9 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
     )
     """Maximum number of source (chunk) ids in relation Graph + VDB."""
 
+    # 来源 ID 达到上限时的处理策略：
+    # - IGNORE_NEW: 忽略新的来源 ID（保留旧的）
+    # - FIFO: 先入先出（删除最旧的，添加新的）
     source_ids_limit_method: str = field(
         default_factory=lambda: normalize_source_ids_limit_method(
             get_env_value(
@@ -694,51 +914,65 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
     )
     """Strategy for enforcing source_id limits: IGNORE_NEW or FIFO."""
 
+    # 实体/关系中存储的最大文件路径数（记录实体来自哪些文件）
     max_file_paths: int = field(
         default=get_env_value("MAX_FILE_PATHS", DEFAULT_MAX_FILE_PATHS, int)
     )
     """Maximum number of file paths to store in entity/relation file_path field."""
 
+    # 文件路径超出限制时的占位符文本（如 "...and 3 more files"）
     file_path_more_placeholder: str = field(default=DEFAULT_FILE_PATH_MORE_PLACEHOLDER)
     """Placeholder text when file paths exceed max_file_paths limit."""
 
+    # ==================== 附加参数（addon_params） ====================
+    # 附加参数是一个灵活的字典，用于传递各种额外配置（如语言、分块器配置、实体类型等）
+
+    # InitVar 表示这个参数只在 __init__ 时使用，不会成为实例属性
     addon_params: InitVar[dict[str, Any] | None] = None
+    # 内部存储的可观察附加参数（修改时自动触发缓存刷新）
     _addon_params: ObservableAddonParams = field(
         default_factory=ObservableAddonParams,
         init=False,
         repr=False,
     )
+    # 标记附加参数是否已修改（需要刷新缓存）
     _addon_params_dirty: bool = field(default=True, init=False, repr=False)
+    # 缓存的实体提取提示词配置
     _entity_extraction_prompt_profile: dict[str, Any] = field(
         default_factory=get_default_entity_extraction_prompt_profile,
         init=False,
         repr=False,
     )
+    # 缓存的 JSON 模式标志（用于检测配置是否变化）
     _cached_entity_extraction_use_json: bool | None = field(
         default=None,
         init=False,
         repr=False,
     )
+    # 解析后的摘要语言（从 addon_params 中解析得到）
     _resolved_summary_language: str = field(
         default=DEFAULT_SUMMARY_LANGUAGE,
         init=False,
         repr=False,
     )
 
-    # Storages Management
-    # ---
+    # ==================== 存储管理配置 ====================
 
+    # 已弃用：是否自动管理存储状态（现在必须手动调用 initialize_storages）
     # TODO: Deprecated (LightRAG will never initialize storage automatically on creation，and finalize should be call before destroying)
     auto_manage_storages_states: bool = field(default=False)
     """If True, lightrag will automatically calls initialize_storages and finalize_storages at the appropriate times."""
 
+    # 余弦相似度阈值（向量检索时，相似度高于此值的结果才会被返回）
     cosine_better_than_threshold: float = field(
         default=float(os.getenv("COSINE_THRESHOLD", 0.2))
     )
 
+    # Ollama 服务器信息配置（用于 Ollama 兼容 API）
     ollama_server_infos: Optional[OllamaServerInfos] = field(default=None)
     """Configuration for Ollama server information."""
 
+    # 存储状态跟踪（NOT_CREATED → CREATED → INITIALIZED → FINALIZED）
     _storages_status: StoragesStatus = field(default=StoragesStatus.NOT_CREATED)
 
     def _mark_addon_params_dirty(self) -> None:
@@ -961,11 +1195,26 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         }
 
     def __post_init__(self, addon_params: dict[str, Any] | None):
+        """初始化后钩子 - 在 dataclass 自动生成 __init__ 之后自动调用。
+
+        【什么是 __post_init__？】
+        dataclass 会自动生成 __init__ 方法，但有时我们需要在初始化完成后
+        执行额外的设置逻辑。__post_init__ 就是为此设计的钩子方法。
+
+        这个方法负责：
+        1. 验证配置参数的合法性
+        2. 初始化分词器
+        3. 设置存储后端类
+        4. 创建所有存储实例
+        5. 配置 LLM 角色包装器
+        """
+        # 延迟导入（避免循环导入问题）
         from lightrag.kg.shared_storage import (
             initialize_share_data,
         )
 
-        # Fail fast if deprecated ENTITY_TYPES env var is set
+        # 快速失败检查：如果用户设置了已弃用的 ENTITY_TYPES 环境变量，立即报错
+        # 并提示用户使用新的配置方式
         if os.getenv("ENTITY_TYPES") is not None:
             raise SystemExit(
                 "ERROR: ENTITY_TYPES environment variable is no longer supported. "
@@ -973,11 +1222,14 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 "Set addon_params={'entity_types_guidance': '...'} or replace the prompt template."
             )
 
+        # 设置附加参数（规范化并包装为可观察对象）
         self._replace_addon_params(addon_params, mark_dirty=False)
+        # 应用分块大小配置覆盖（协调多层配置的优先级）
         self._apply_chunk_size_overlay()
+        # 刷新附加参数缓存（解析语言、提示词配置等）
         self._refresh_addon_params_cache()
 
-        # Handle deprecated parameters
+        # 处理已弃用的参数：如果用户传入了 log_level 或 log_file_path，发出警告
         if self.log_level is not None:
             warnings.warn(
                 "WARNING: log_level parameter is deprecated, use setup_logger in utils.py instead",
@@ -991,19 +1243,22 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 stacklevel=2,
             )
 
-        # Remove these attributes to prevent their use
+        # 删除已弃用的属性，防止用户继续使用它们
         if hasattr(self, "log_level"):
             delattr(self, "log_level")
         if hasattr(self, "log_file_path"):
             delattr(self, "log_file_path")
 
+        # 初始化共享数据（全局命名空间数据、锁等）
         initialize_share_data()
 
+        # 如果工作目录不存在，则创建它
         if not os.path.exists(self.working_dir):
             logger.info(f"Creating working directory {self.working_dir}")
             os.makedirs(self.working_dir)
 
-        # Verify storage implementation compatibility and environment variables
+        # 验证存储实现的兼容性和环境变量配置
+        # 检查用户配置的存储后端名称是否合法，以及所需的环境变量是否已设置
         storage_configs = [
             ("KV_STORAGE", self.kv_storage),
             ("VECTOR_STORAGE", self.vector_storage),
@@ -1012,30 +1267,29 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         ]
 
         for storage_type, storage_name in storage_configs:
-            # Verify storage implementation compatibility
+            # 验证存储实现名称是否合法（如 "JsonKVStorage" 是否是有效的 KV 存储）
             verify_storage_implementation(storage_type, storage_name)
-            # Check environment variables
+            # 检查该存储后端所需的环境变量是否已配置（如数据库连接串）
             check_storage_env_vars(storage_name)
 
-        # Ensure vector_db_storage_cls_kwargs has required fields
+        # 确保向量数据库配置包含必需的余弦相似度阈值字段
         self.vector_db_storage_cls_kwargs = {
             "cosine_better_than_threshold": self.cosine_better_than_threshold,
             **self.vector_db_storage_cls_kwargs,
         }
 
-        # Init Tokenizer
-        # Post-initialization hook to handle backward compatabile tokenizer initialization based on provided parameters
+        # 初始化分词器：如果用户没有提供自定义分词器，则根据模型名创建默认的 Tiktoken 分词器
         if self.tokenizer is None:
             if self.tiktoken_model_name:
                 self.tokenizer = TiktokenTokenizer(self.tiktoken_model_name)
             else:
                 self.tokenizer = TiktokenTokenizer()
 
-        # Initialize ollama_server_infos if not provided
+        # 初始化 Ollama 服务器信息（如果未提供）
         if self.ollama_server_infos is None:
             self.ollama_server_infos = OllamaServerInfos()
 
-        # Validate config
+        # 验证配置参数的合理性，不合理时发出警告
         if self.force_llm_summary_on_merge < 3:
             logger.warning(
                 f"force_llm_summary_on_merge should be at least 3, got {self.force_llm_summary_on_merge}"
@@ -1049,6 +1303,10 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 f"max_total_tokens({self.summary_max_tokens}) should greater than summary_length_recommended({self.summary_length_recommended})"
             )
 
+        # 如果配置了重排序函数，用优先级限流装饰器包装它
+        # 【什么是装饰器？】
+        # 装饰器是一个"包装"函数的函数，在不修改原函数代码的情况下添加额外功能。
+        # 这里给重排序函数添加了"并发数限制"和"超时控制"功能。
         if self.rerank_model_func is not None:
             self.rerank_model_func = priority_limit_async_func_call(
                 self.rerank_model_max_async,
@@ -1057,8 +1315,8 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 concurrency_group="rerank",
             )(self.rerank_model_func)
 
-        # Init Embedding
-        # Step 1: Capture embedding_func and max_token_size before applying rate_limit decorator
+        # ===== 初始化嵌入函数 =====
+        # 第一步：在应用限流装饰器之前，先保存原始的嵌入函数和 max_token_size
         original_embedding_func = self.embedding_func
         embedding_max_token_size = None
         if self.embedding_func and hasattr(self.embedding_func, "max_token_size"):
@@ -1068,18 +1326,18 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             )
         self.embedding_token_limit = embedding_max_token_size
 
-        # Fix global_config now
+        # 构建全局配置字典（包含所有配置参数，传递给各个存储实例）
         global_config = self._build_global_config()
-        # Restore original EmbeddingFunc object (asdict converts it to dict)
+        # 恢复原始的 EmbeddingFunc 对象（asdict 会把它转成普通字典，需要还原）
         global_config["embedding_func"] = original_embedding_func
 
+        # 在调试日志中打印所有配置参数
         _print_config = ",\n  ".join([f"{k} = {v}" for k, v in global_config.items()])
         logger.debug(f"LightRAG init with param:\n  {_print_config}\n")
 
-        # Step 2: Apply priority wrapper decorator to EmbeddingFunc's inner func
-        # Create a NEW EmbeddingFunc instance with the wrapped func to avoid mutating the caller's object
-        # This ensures _generate_collection_suffix can still access attributes (model_name, embedding_dim)
-        # while preventing side effects when the same EmbeddingFunc is reused across multiple LightRAG instances
+        # 第二步：给嵌入函数应用优先级限流装饰器
+        # 创建一个新的 EmbeddingFunc 实例（不修改调用者的原始对象）
+        # 这样同一个 EmbeddingFunc 可以被多个 LightRAG 实例复用而不会互相影响
         if self.embedding_func is not None:
             wrapped_func = priority_limit_async_func_call(
                 self.embedding_func_max_async,
@@ -1087,10 +1345,11 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 queue_name="Embedding func",
                 concurrency_group="embedding",
             )(self.embedding_func.func)
-            # Use dataclasses.replace() to create a new instance, leaving the original unchanged
+            # 使用 dataclasses.replace() 创建新实例，保持原始对象不变
             self.embedding_func = replace(self.embedding_func, func=wrapped_func)
 
-        # Initialize all storages
+        # ===== 初始化所有存储后端类 =====
+        # 根据配置名称获取对应的存储类（工厂模式）
         self.key_string_value_json_storage_cls: type[BaseKVStorage] = get_storage_class(
             self.kv_storage
         )  # type: ignore
@@ -1100,6 +1359,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         self.graph_storage_cls: type[BaseGraphStorage] = get_storage_class(
             self.graph_storage
         )  # type: ignore
+        # 使用 partial 预填充 global_config 参数，简化后续创建实例时的参数传递
         self.key_string_value_json_storage_cls = partial(  # type: ignore
             self.key_string_value_json_storage_cls, global_config=global_config
         )
@@ -1110,9 +1370,13 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             self.graph_storage_cls, global_config=global_config
         )
 
-        # Initialize document status storage
+        # 初始化文档状态存储类
         self.doc_status_storage_cls = get_storage_class(self.doc_status_storage)
 
+        # ===== 创建各个存储实例 =====
+        # 每个存储实例负责存储不同类型的数据：
+
+        # LLM 响应缓存 - 存储 LLM 的回复，避免相同问题重复调用
         self.llm_response_cache: BaseKVStorage = self.key_string_value_json_storage_cls(  # type: ignore
             namespace=NameSpace.KV_STORE_LLM_RESPONSE_CACHE,
             workspace=self.workspace,
@@ -1120,60 +1384,71 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             embedding_func=self.embedding_func,
         )
 
+        # 文本块存储 - 存储文档被切分后的各个文本块
         self.text_chunks: BaseKVStorage = self.key_string_value_json_storage_cls(  # type: ignore
             namespace=NameSpace.KV_STORE_TEXT_CHUNKS,
             workspace=self.workspace,
             embedding_func=self.embedding_func,
         )
 
+        # 全文档存储 - 存储原始文档的完整内容
         self.full_docs: BaseKVStorage = self.key_string_value_json_storage_cls(  # type: ignore
             namespace=NameSpace.KV_STORE_FULL_DOCS,
             workspace=self.workspace,
             embedding_func=self.embedding_func,
         )
 
+        # 实体全量存储 - 存储所有提取出的实体的完整信息（名称、类型、描述等）
         self.full_entities: BaseKVStorage = self.key_string_value_json_storage_cls(  # type: ignore
             namespace=NameSpace.KV_STORE_FULL_ENTITIES,
             workspace=self.workspace,
             embedding_func=self.embedding_func,
         )
 
+        # 关系全量存储 - 存储所有提取出的关系的完整信息（源实体、目标实体、描述等）
         self.full_relations: BaseKVStorage = self.key_string_value_json_storage_cls(  # type: ignore
             namespace=NameSpace.KV_STORE_FULL_RELATIONS,
             workspace=self.workspace,
             embedding_func=self.embedding_func,
         )
 
+        # 实体-文本块关联存储 - 记录每个实体与哪些文本块相关
         self.entity_chunks: BaseKVStorage = self.key_string_value_json_storage_cls(  # type: ignore
             namespace=NameSpace.KV_STORE_ENTITY_CHUNKS,
             workspace=self.workspace,
             embedding_func=self.embedding_func,
         )
 
+        # 关系-文本块关联存储 - 记录每个关系与哪些文本块相关
         self.relation_chunks: BaseKVStorage = self.key_string_value_json_storage_cls(  # type: ignore
             namespace=NameSpace.KV_STORE_RELATION_CHUNKS,
             workspace=self.workspace,
             embedding_func=self.embedding_func,
         )
 
+        # 知识图谱存储 - 存储实体和关系组成的图结构（节点和边）
         self.chunk_entity_relation_graph: BaseGraphStorage = self.graph_storage_cls(  # type: ignore
             namespace=NameSpace.GRAPH_STORE_CHUNK_ENTITY_RELATION,
             workspace=self.workspace,
             embedding_func=self.embedding_func,
         )
 
+        # 实体向量数据库 - 存储实体的嵌入向量，用于语义搜索实体
+        # meta_fields 指定向量记录中附带的元数据字段
         self.entities_vdb: BaseVectorStorage = self.vector_db_storage_cls(  # type: ignore
             namespace=NameSpace.VECTOR_STORE_ENTITIES,
             workspace=self.workspace,
             embedding_func=self.embedding_func,
             meta_fields={"entity_name", "source_id", "content", "file_path"},
         )
+        # 关系向量数据库 - 存储关系的嵌入向量，用于语义搜索关系
         self.relationships_vdb: BaseVectorStorage = self.vector_db_storage_cls(  # type: ignore
             namespace=NameSpace.VECTOR_STORE_RELATIONSHIPS,
             workspace=self.workspace,
             embedding_func=self.embedding_func,
             meta_fields={"src_id", "tgt_id", "source_id", "content", "file_path"},
         )
+        # 文本块向量数据库 - 存储文本块的嵌入向量，用于 naive 模式的直接向量检索
         self.chunks_vdb: BaseVectorStorage = self.vector_db_storage_cls(  # type: ignore
             namespace=NameSpace.VECTOR_STORE_CHUNKS,
             workspace=self.workspace,
@@ -1181,7 +1456,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             meta_fields={"full_doc_id", "content", "file_path"},
         )
 
-        # Initialize document status storage
+        # 文档状态存储 - 跟踪每个文档的处理进度（PENDING/PROCESSING/PROCESSED/FAILED）
         self.doc_status: DocStatusStorage = self.doc_status_storage_cls(
             namespace=NameSpace.DOC_STATUS,
             workspace=self.workspace,
@@ -1189,10 +1464,10 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             embedding_func=None,
         )
 
-        # Per-role isolated LLM wrappers (independent queues per role).
-        # The base ``self.llm_model_func`` is intentionally NOT queue-wrapped:
-        # every code path that calls an LLM goes through one of the role
-        # wrappers built below, so concurrency is enforced at the role layer.
+        # ===== 初始化 LLM 角色包装器 =====
+        # 每个角色（如 extract、query、summary）有独立的并发队列，
+        # 这样不同任务的 LLM 调用不会互相阻塞。
+        # 基础的 self.llm_model_func 故意不加限流，因为所有调用都通过角色包装器进行。
         base_llm_func = self.llm_model_func
         if base_llm_func is None:
             raise ValueError("llm_model_func must be provided")
@@ -1222,25 +1497,29 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 f"Valid roles are: {valid_roles}"
             )
 
+        # 为每个角色创建 LLM 状态对象（包含原始函数、参数、并发限制等）
         self._role_llm_states: dict[str, _RoleLLMState] = {}
         for spec in ROLES:
+            # 获取用户对该角色的自定义配置
             override = user_role_configs.get(spec.name)
             if override is None:
-                cfg = RoleLLMConfig()
+                cfg = RoleLLMConfig()  # 没有自定义配置，使用默认值
             elif isinstance(override, RoleLLMConfig):
-                cfg = override
+                cfg = override  # 直接使用 RoleLLMConfig 对象
             elif isinstance(override, Mapping):
-                cfg = RoleLLMConfig(**dict(override))
+                cfg = RoleLLMConfig(**dict(override))  # 从字典创建配置
             else:
                 raise TypeError(
                     f"role_llm_configs[{spec.name!r}] must be RoleLLMConfig or "
                     f"a dict, got {type(override).__name__}"
                 )
 
+            # 确定该角色的最大并发数（优先用配置值，否则从环境变量读取）
             max_async = cfg.max_async
             if max_async is None:
                 max_async = _optional_env_int(f"{spec.env_prefix}_MAX_ASYNC_LLM")
 
+            # 处理元数据（如模型名、绑定信息等）
             metadata = {}
             if cfg.metadata is not None:
                 if not isinstance(cfg.metadata, Mapping):
@@ -1250,6 +1529,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     )
                 metadata = deepcopy(dict(cfg.metadata))
 
+            # 创建角色状态对象：如果角色没有自定义函数，则使用基础 LLM 函数
             self._role_llm_states[spec.name] = _RoleLLMState(
                 raw_func=cfg.func or base_llm_func,
                 kwargs=cfg.kwargs,
@@ -1258,21 +1538,36 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 metadata=metadata,
             )
 
+        # 重建所有角色的 LLM 包装函数（应用限流装饰器）
         self._rebuild_role_llm_funcs()
+        # 在日志中记录角色配置信息
         self._log_llm_role_config("initialized")
 
+        # 标记存储状态为 CREATED（已创建但未初始化）
         self._storages_status = StoragesStatus.CREATED
 
     async def initialize_storages(self):
-        """Storage initialization must be called one by one to prevent deadlock"""
+        """初始化所有存储后端 - 必须在使用 LightRAG 之前调用！
+
+        【重要】这是使用 LightRAG 的关键步骤：
+        ```python
+        rag = LightRAG(...)
+        await rag.initialize_storages()  # 必须调用！
+        await rag.ainsert("...")         # 然后才能使用
+        ```
+
+        这个方法会：
+        1. 记录当前事件循环（用于后续的跨循环检测）
+        2. 设置默认工作空间
+        3. 初始化管道状态
+        4. 逐个初始化所有存储实例（连接数据库、创建表等）
+        """
         if self._storages_status == StoragesStatus.CREATED:
-            # Record the loop the storages (and their shared_storage locks) bind
-            # to, so the synchronous wrappers can fail fast if later driven from a
-            # different loop (run_in_executor / a loop on another thread).
+            # 记录当前事件循环，用于同步包装器的跨循环检测
             self._owning_loop = asyncio.get_running_loop()
 
-            # Set the first initialized workspace will set the default workspace
-            # Allows namespace operation without specifying workspace for backward compatibility
+            # 设置默认工作空间（第一个初始化的实例的 workspace 成为默认值）
+            # 这样后续的命名空间操作可以不指定 workspace（向后兼容）
             default_workspace = get_default_workspace()
             if default_workspace is None:
                 set_default_workspace(self.workspace)
@@ -1282,34 +1577,40 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     f"while default workspace is set to '{default_workspace}'"
                 )
 
-            # Auto-initialize pipeline_status for this workspace
+            # 自动初始化该工作空间的管道状态（用于跟踪文档处理进度）
             from lightrag.kg.shared_storage import initialize_pipeline_status
 
             await initialize_pipeline_status(workspace=self.workspace)
 
+            # 逐个初始化所有存储实例（连接数据库、创建表/集合、加载索引等）
+            # 注意：必须逐个初始化而不能并行，以防止死锁
             for storage in (
-                self.full_docs,
-                self.text_chunks,
-                self.full_entities,
-                self.full_relations,
-                self.entity_chunks,
-                self.relation_chunks,
-                self.entities_vdb,
-                self.relationships_vdb,
-                self.chunks_vdb,
-                self.chunk_entity_relation_graph,
-                self.llm_response_cache,
-                self.doc_status,
+                self.full_docs,           # 全文档存储
+                self.text_chunks,         # 文本块存储
+                self.full_entities,       # 实体存储
+                self.full_relations,      # 关系存储
+                self.entity_chunks,       # 实体-块关联
+                self.relation_chunks,     # 关系-块关联
+                self.entities_vdb,        # 实体向量库
+                self.relationships_vdb,   # 关系向量库
+                self.chunks_vdb,          # 文本块向量库
+                self.chunk_entity_relation_graph,  # 知识图谱
+                self.llm_response_cache,  # LLM 缓存
+                self.doc_status,          # 文档状态
             ):
                 if storage:
-                    # logger.debug(f"Initializing storage: {storage}")
                     await storage.initialize()
 
+            # 标记所有存储已初始化完成
             self._storages_status = StoragesStatus.INITIALIZED
             logger.debug("All storage types initialized")
 
     async def finalize_storages(self):
-        """Asynchronously finalize the storages with improved error handling"""
+        """关闭所有存储连接 - 在程序结束前调用，确保数据全部写入磁盘。
+
+        类似于关闭数据库连接、保存文件等操作。
+        每个存储单独关闭，确保一个失败不会影响其他的关闭。
+        """
         if self._storages_status == StoragesStatus.INITIALIZED:
             storages = [
                 ("full_docs", self.full_docs),
@@ -1356,7 +1657,10 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
 
             self._storages_status = StoragesStatus.FINALIZED
 
+    # ==================== 知识图谱查询方法 ====================
+
     async def get_graph_labels(self):
+        """获取知识图谱中所有节点的标签（实体名称列表）"""
         text = await self.chunk_entity_relation_graph.get_all_labels()
         return text
 
@@ -1366,26 +1670,28 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         max_depth: int = 3,
         max_nodes: int = None,
     ) -> KnowledgeGraph:
-        """Get knowledge graph for a given label
+        """获取指定实体的知识图谱子图（用于前端可视化展示）
 
-        Args:
-            node_label (str): Label to get knowledge graph for
-            max_depth (int): Maximum depth of graph
-            max_nodes (int, optional): Maximum number of nodes to return. Defaults to self.max_graph_nodes.
+        参数:
+            node_label: 起始实体名称（从哪个节点开始探索）
+            max_depth: 最大探索深度（从起始节点向外扩展几层）
+            max_nodes: 最大返回节点数（防止图太大）
 
-        Returns:
-            KnowledgeGraph: Knowledge graph containing nodes and edges
+        返回:
+            KnowledgeGraph: 包含节点和边的知识图谱数据
         """
-        # Use self.max_graph_nodes as default if max_nodes is None
+        # 如果没有指定 max_nodes，使用配置中的默认值
         if max_nodes is None:
             max_nodes = self.max_graph_nodes
         else:
-            # Limit max_nodes to not exceed self.max_graph_nodes
+            # 确保不超过配置的最大值
             max_nodes = min(max_nodes, self.max_graph_nodes)
 
         return await self.chunk_entity_relation_graph.get_knowledge_graph(
             node_label, max_depth, max_nodes
         )
+
+    # ==================== 文档插入方法 ====================
 
     def insert(
         self,
@@ -1396,20 +1702,24 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         file_paths: str | list[str] | None = None,
         track_id: str | None = None,
     ) -> str:
-        """Sync Insert documents with checkpoint support
+        """同步版文档插入 - 将文档插入到知识图谱中（同步版本，适合简单脚本）
 
-        Args:
-            input: Single document string or list of document strings
-            split_by_character: if split_by_character is not None, split the string by character, if chunk longer than
-            chunk_token_size, it will be split again by token size.
-            split_by_character_only: if split_by_character_only is True, split the string by character only, when
-            split_by_character is None, this parameter is ignored.
-            ids: single string of the document ID or list of unique document IDs, if not provided, MD5 hash IDs will be generated
-            file_paths: single string of the file path or list of file paths, used for citation
-            track_id: tracking ID for monitoring processing status, if not provided, will be generated
+        【工作流程】
+        1. 将文档切分成小块（chunk）
+        2. 对每个块调用 LLM 提取实体和关系
+        3. 将实体和关系存入知识图谱
+        4. 将文本块的向量存入向量数据库
 
-        Returns:
-            str: tracking ID for monitoring processing status
+        参数:
+            input: 单个文档字符串或文档字符串列表
+            split_by_character: 按指定字符切分（如 "\n\n" 按段落切分）
+            split_by_character_only: 是否仅按指定字符切分（不再按 token 数二次切分）
+            ids: 文档 ID（不提供则自动生成 MD5 哈希）
+            file_paths: 文件路径（用于引用源）
+            track_id: 跟踪 ID（用于监控处理进度）
+
+        返回:
+            str: 跟踪 ID，可用于查询处理状态
         """
         return _run_sync(
             lambda: self.ainsert(
@@ -1434,48 +1744,39 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         file_paths: str | list[str] | None = None,
         track_id: str | None = None,
     ) -> str:
-        """Async insert documents with checkpoint support (fixed-token chunking only).
+        """异步文档插入 - LightRAG 的核心文档录入方法（推荐使用）
 
-        SDK convenience entry point. It **always** chunks with the fixed-token
-        (F) strategy: ``process_options`` is intentionally not passed, so the
-        document runs the F chunker. ``split_by_character`` /
-        ``split_by_character_only`` are F-strategy runtime args; the rest of
-        the F config (``chunk_token_size`` / ``chunk_overlap_token_size``,
-        seeded from ``CHUNK_F_SIZE`` / ``CHUNK_SIZE`` etc.) comes from
-        ``addon_params['chunker']['fixed_token']``. ``ainsert`` cannot select
-        the recursive-character (R), semantic-vector (V), or paragraph-semantic
-        (P) strategies.
+        【完整处理流程】
+        1. 生成跟踪 ID（用于监控进度）
+        2. 解析分块配置（确定如何切分文档）
+        3. 将文档加入处理队列（apipeline_enqueue_documents）
+        4. 启动管道处理（apipeline_process_enqueue_documents）：
+           a. 将文档切分成小块
+           b. 对每个块调用 LLM 提取实体和关系
+           c. 将实体/关系存入知识图谱
+           d. 将文本块向量化存入向量数据库
 
-        The LightRAG **server / REST API does not call this method** — it
-        ingests via :meth:`apipeline_enqueue_documents` +
-        :meth:`apipeline_process_enqueue_documents` with a per-document
-        ``process_options`` selector, which is how F/R/V/P are chosen there.
-        To use R/V/P (or pass an explicit per-document ``chunk_options``) from
-        the SDK, call those two methods directly with ``process_options=…``
-        instead of ``ainsert``.
+        【注意】这个方法始终使用固定 token 分块策略（F 策略）。
+        如需使用其他分块策略（R/V/P），请直接调用
+        apipeline_enqueue_documents + apipeline_process_enqueue_documents。
 
-        Args:
-            input: Single document string or list of document strings
-            split_by_character: if split_by_character is not None, split the string by character, if chunk longer than
-            chunk_token_size, it will be split again by token size.
-            split_by_character_only: if split_by_character_only is True, split the string by character only, when
-            split_by_character is None, this parameter is ignored.
-            ids: list of unique document IDs, if not provided, MD5 hash IDs will be generated
-            file_paths: list of file paths corresponding to each document, used for citation
-            track_id: tracking ID for monitoring processing status, if not provided, will be generated
+        参数:
+            input: 单个文档字符串或文档字符串列表
+            split_by_character: 按指定字符切分（如 "\n\n" 按段落）
+            split_by_character_only: 是否仅按字符切分（不再按 token 二次切分）
+            ids: 文档 ID 列表（不提供则自动生成 MD5 哈希）
+            file_paths: 文件路径列表（用于引用源）
+            track_id: 跟踪 ID（用于监控处理进度）
 
-        Returns:
-            str: tracking ID for monitoring processing status
+        返回:
+            str: 跟踪 ID
         """
-        # Generate track_id if not provided
+        # 如果没有提供跟踪 ID，自动生成一个
         if track_id is None:
             track_id = generate_track_id("insert")
 
-        # Capture the F-strategy runtime args into a chunk_options
-        # snapshot before enqueue so they become a per-document
-        # setting.  ``apipeline_enqueue_documents`` itself doesn't take
-        # split args — chunk_options is the canonical chunker-config
-        # carrier; runtime split args are an ainsert-only concern.
+        # 解析分块配置：将 F 策略的运行时参数（split_by_character 等）
+        # 转换为 chunk_options 快照，作为每个文档的独立配置
         from lightrag.parser.routing import resolve_chunk_options
 
         chunk_opts = resolve_chunk_options(
@@ -1483,6 +1784,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             split_by_character=split_by_character,
             split_by_character_only=split_by_character_only,
         )
+        # 第一步：将文档加入处理队列（去重、生成 ID、写入 doc_status）
         await self.apipeline_enqueue_documents(
             input,
             ids,
@@ -1490,6 +1792,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             track_id,
             chunk_options=chunk_opts,
         )
+        # 第二步：启动管道处理（分块、提取实体、构建图谱）
         await self.apipeline_process_enqueue_documents()
 
         return track_id
@@ -1694,54 +1997,67 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     f"{type(storage_inst).__name__}: {e}"
                 )
 
+    # async def: 声明一个"异步函数"。异步函数在调用时不会立即执行，而是返回一个协程对象，需要配合 await 使用。
+    # self: 代表类实例对象本身（类似于其他语言的 this）。
+    # pipeline_status: 用于跟踪处理管道状态的字典，这里是可选参数，默认为 None。
+    # pipeline_status_lock: 异步锁，用于在多线程/多协程并发写入 pipeline_status 时，确保数据安全。
     async def _insert_done(
         self, pipeline_status=None, pipeline_status_lock=None
     ) -> None:
+        # self._index_storages() 获取当前所有需要刷写/持久化到磁盘的存储后端实例列表（如向量库、图数据库等）。
         storages = self._index_storages()
 
+        # 定义一个内部异步函数，用于持久化单个存储实例。
         async def _flush_one(storage_inst) -> None:
-            # Wrap each flush so a failure carries the driver name + namespace.
-            # The pipeline uses this to abort the batch with an actionable
-            # reason instead of misattributing a shared-buffer flush error to
-            # whichever document happened to trigger index_done_callback.
+            # try-except: 异常捕获块。如果在 try 范围内的代码运行报错，程序不会崩溃，而是跳转到 except 块执行错误处理。
             try:
+                # cast: 类型转换工具（仅在静态检查时有用），将 storage_inst 声明为 StorageNameSpace 类型。
+                # await: 等待异步操作 index_done_callback 执行完毕，该回调会将缓存中的数据真正写入硬盘或外部数据库。
                 await cast(StorageNameSpace, storage_inst).index_done_callback()
             except Exception as e:
+                # getattr: 获取对象属性。如果 storage_inst 包含 final_namespace 属性就获取它，否则尝试获取 namespace，如果都没有则返回空字符串。
                 namespace = getattr(storage_inst, "final_namespace", None) or getattr(
                     storage_inst, "namespace", ""
                 )
+                # raise: 主动抛出异常。这里抛出自定义的 IndexFlushError 错误，带有驱动类名、命名空间和原始异常 e。
                 raise IndexFlushError(type(storage_inst).__name__, namespace, e) from e
 
-        # Await every flush to completion (return_exceptions=True) before
-        # raising. With the default gather, the first IndexFlushError is
-        # propagated while sibling flush coroutines keep running detached —
-        # they could commit records or race _discard_pending_index_ops after
-        # the abort decision, and a second failing sibling would surface as a
-        # "Task exception was never retrieved" warning. Collecting all results
-        # first makes teardown deterministic and lets us report every failure.
+        # asyncio.gather: 并发执行多个异步任务。
+        # *[_flush_one(inst) for inst in storages]: 使用列表推导式为每一个存储后端生成一个刷写协程，并用 * 拆包传给 gather。
+        # return_exceptions=True: 当某个协程报错时，gather 不会立即中断，而是收集错误并继续运行其他协程，最后把错误作为结果返回。
         results = await asyncio.gather(
             *[_flush_one(inst) for inst in storages], return_exceptions=True
         )
+        # 筛选出返回结果中属于异常（BaseException）的错误，存入 errors 列表。
         errors = [r for r in results if isinstance(r, BaseException)]
+        # if errors: 如果 errors 列表不为空（即至少有一个存储刷写失败）。
         if errors:
-            # A cooperative cancellation must propagate as-is, not be reported
-            # as a storage flush failure (_flush_one's `except Exception` does
-            # not catch CancelledError, so it lands here as a result).
+            # 遍历所有收集到的错误。
             for exc in errors:
+                # 如果是 asyncio 协作式取消异常（例如用户手动中断了任务），直接重新抛出它，而不是当作刷写失败。
                 if isinstance(exc, asyncio.CancelledError):
                     raise exc
+            # 如果有多个错误，将除第一个以外的其余错误记录到日志中。
             for extra in errors[1:]:
                 logger.error(f"Additional index flush failure: {extra}")
+            # 抛出 errors 列表中的第一个错误，通知调用者刷写失败。
             raise errors[0]
 
+        # 准备一条日志信息，表示内存数据库已成功持久化到磁盘。
         log_message = "In memory DB persist to disk"
+        # 记录信息日志。
         logger.info(log_message)
 
+        # 如果传入了状态字典和异步锁，则将该消息写入状态，用于前端或日志中展示。
         if pipeline_status is not None and pipeline_status_lock is not None:
+            # async with: 异步上下文管理器。获取锁，在 block 块结束时自动释放锁。防止多个协程同时修改导致数据错乱。
             async with pipeline_status_lock:
+                # 记录最新的状态消息。
                 pipeline_status["latest_message"] = log_message
+                # 将消息追加到历史消息列表中。
                 pipeline_status["history_messages"].append(log_message)
 
+    # 声明另一个异步函数，带清理的插入完成操作。
     async def _insert_done_with_cleanup(self) -> None:
         """``_insert_done`` for UPSERT-oriented direct (non-pipeline) callers,
         discarding the pending buffers on a flush failure.
@@ -1764,18 +2080,22 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         ``_insert_done`` so failed deletes stay buffered for a later retry.
         """
         try:
+            # 等待常规的插入完成逻辑。
             await self._insert_done()
         except IndexFlushError:
-            # Direct callers have no concurrent-enqueue contract, so clear
-            # full_docs too (skip_enqueue_owned=False) — otherwise a permanent
-            # full_docs bulk failure stays buffered and replays on every later
-            # _insert_done().
+            # 如果发生了刷写错误，说明写入数据库失败，未落盘的脏数据可能残留在缓存缓冲区。
+            # 为了防止下次调用时再次把坏数据发往服务器，这里需要丢弃所有挂起的未完成索引操作。
+            # skip_enqueue_owned=False 表示连同全量文档的入队缓冲区也一起清理。
             await self._discard_pending_index_ops(skip_enqueue_owned=False)
+            # 重新向上抛出异常，让上层调用者知道发生了错误。
             raise
 
+    # 普通同步函数，用于向外暴露同步调用的接口。
     def insert_custom_kg(
         self, custom_kg: dict[str, Any], full_doc_id: str = None
     ) -> None:
+        # _run_sync: 自定义辅助函数，用于在同步环境（如普通 Python 线程）中安全运行异步协程。
+        # 这里把异步的 ainsert_custom_kg 包装并同步运行。
         _run_sync(
             lambda: self.ainsert_custom_kg(custom_kg, full_doc_id),
             sync_name="insert_custom_kg",
@@ -1783,30 +2103,46 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             owning_loop=self._owning_loop,
         )
 
+    # async def: 异步函数。此函数支持异步插入用户自定义的知识图谱数据（含 chunks, entities, relationships）。
+    # custom_kg: 字典类型，包含自定义的图谱数据。
+    # full_doc_id: 关联的文档ID，可选参数，默认为 None。
     async def ainsert_custom_kg(
         self,
         custom_kg: dict[str, Any],
         full_doc_id: str = None,
     ) -> None:
+        # 标志变量：代表底层存储数据是否有更新，如果有，后续需要执行 _insert_done 完成落盘。
         update_storage = False
         try:
-            # Insert chunks into vector storage
+            # 存储格式化后的所有分块数据的字典，键为 chunk_id，值为分块信息字典。
             all_chunks_data: dict[str, dict[str, str]] = {}
+            # 映射表：将原始数据的 source_id 映射到自动生成的唯一 chunk_id，供后续实体关联时使用。
             chunk_to_source_map: dict[str, str] = {}
+            
+            # 遍历 custom_kg 中键为 "chunks" 的列表。若无此键，则返回空列表 []。
             for chunk_data in custom_kg.get("chunks", []):
+                # 规范化/清理文本内容，确保编码格式安全，避免非法字符导致分词或存储失败。
                 chunk_content = sanitize_text_for_encoding(chunk_data["content"])
+                # 获取原数据中的源ID。
                 source_id = chunk_data["source_id"]
+                # 规范化文件路径。如果没有提供 file_path 字段，则默认标记为 "custom_kg"。
                 file_path = normalize_document_file_path(
                     chunk_data.get("file_path", "custom_kg")
                 )
+                # 使用分词器对内容进行编码，并使用 len() 计算分块占用的 token 数量。
+                # 【什么是 token？】
+                # 大语言模型不直接读取文字，而是把文字拆分成称为 token 的语义单元（通常一个单词或 1-2 个汉字是一个 token）。
                 tokens = len(self.tokenizer.encode(chunk_content))
+                # 获取分块在文档中的顺序索引，若无此字段则默认为 0。
                 chunk_order_index = (
                     0
                     if "chunk_order_index" not in chunk_data.keys()
                     else chunk_data["chunk_order_index"]
                 )
+                # 根据文本内容计算 MD5 哈希作为分块的唯一 ID，并加上 "chunk-" 前缀，确保内容相同的分块产生相同的 ID。
                 chunk_id = compute_mdhash_id(chunk_content, prefix="chunk-")
 
+                # 构建最终写入存储的规范化分块记录。
                 chunk_entry = {
                     "content": chunk_content,
                     "source_id": source_id,
@@ -1816,107 +2152,119 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     if full_doc_id is not None
                     else source_id,
                     "file_path": file_path,
+                    # 将状态设置为已处理完成（PROCESSED）。
                     "status": DocStatus.PROCESSED,
                 }
+                # 将该记录存入大字典中。
                 all_chunks_data[chunk_id] = chunk_entry
+                # 记录源ID到分块ID的映射。
                 chunk_to_source_map[source_id] = chunk_id
+                # 标记存储有更新。
                 update_storage = True
 
+            # 如果解析出了分块数据，则并发更新向量数据库与文本块键值库。
             if all_chunks_data:
+                # 使用 asyncio.gather 并发执行两个异步数据库更新操作：
+                # 1. self.chunks_vdb.upsert(all_chunks_data): 写入向量数据库（用于相似度语义搜索）
+                # 2. self.text_chunks.upsert(all_chunks_data): 写入文本键值库（用于根据 ID 快速获取文本原文）
                 await asyncio.gather(
                     self.chunks_vdb.upsert(all_chunks_data),
                     self.text_chunks.upsert(all_chunks_data),
                 )
 
-            # Keep the last declaration for each entity_name so batch backends
-            # preserve the old serial upsert semantics deterministically.
+            # 实体去重：为确保向后兼容的串行插入语义，对每一个 entity_name，仅保留最后一个声明。
             deduped_entities: dict[str, dict[str, Any]] = {}
             for entity_data in custom_kg.get("entities", []):
                 entity_name = entity_data["entity_name"]
+                # pop(key, default): 如果 key 存在则移除它并返回；此处用于清除可能重复的旧键。
                 deduped_entities.pop(entity_name, None)
                 deduped_entities[entity_name] = entity_data
 
-            # Insert entities into knowledge graph (batch for performance)
+            # 批量准备插入图谱的实体节点数据。
             all_entities_data: list[dict[str, str]] = []
             entity_nodes: list[tuple[str, dict[str, str]]] = []
             for entity_data in deduped_entities.values():
                 entity_name = entity_data["entity_name"]
+                # 如果没有 entity_type 字段，则默认分类为 "UNKNOWN"。
                 entity_type = entity_data.get("entity_type", "UNKNOWN")
+                # 如果没有提供实体描述，则给出默认文字。
                 description = entity_data.get("description", "No description provided")
+                # 寻找关联的源文本分块。
                 source_chunk_id = entity_data.get("source_id", "UNKNOWN")
                 source_id = chunk_to_source_map.get(source_chunk_id, "UNKNOWN")
                 file_path = normalize_document_file_path(
                     entity_data.get("file_path", "custom_kg")
                 )
 
+                # 如果无法映射到任何已知的 source_id，输出警告日志。
                 if source_id == "UNKNOWN":
                     logger.warning(
                         f"Entity '{entity_name}' has an UNKNOWN source_id. Please check the source mapping."
                     )
 
+                # 构建图数据库节点的基础元数据。
                 node_data: dict[str, str] = {
                     "entity_id": entity_name,
                     "entity_type": entity_type,
                     "description": description,
                     "source_id": source_id,
                     "file_path": file_path,
-                    "created_at": int(time.time()),
+                    "created_at": int(time.time()), # 记录当前秒级时间戳。
                 }
+                # 图节点采用 (节点标识符, 属性字典) 的元组结构存储。
                 entity_nodes.append((entity_name, node_data))
+                # 复制一份节点数据，额外记录实体名字，作为向量库的写入输入。
                 node_data_copy = dict(node_data)
                 node_data_copy["entity_name"] = entity_name
                 all_entities_data.append(node_data_copy)
+                # 标记需要更新存储。
                 update_storage = True
 
-            # Relationship storage is undirected, so keep only the last update
-            # for each endpoint pair regardless of order.
+            # 关系去重：因为图谱中的关系无方向，所以根据两端节点的排序键元组 tuple(sorted((src, tgt))) 确定唯一关系，仅保留最后一次更新。
             deduped_relationships: dict[tuple[str, str], dict[str, Any]] = {}
             for relationship_data in custom_kg.get("relationships", []):
                 src_id = relationship_data["src_id"]
                 tgt_id = relationship_data["tgt_id"]
+                # 排序后组合成元组，使 A-B 和 B-A 被视作同一条边。
                 relation_key = tuple(sorted((src_id, tgt_id)))
                 deduped_relationships.pop(relation_key, None)
                 deduped_relationships[relation_key] = relationship_data
 
-            # Coarse-grained keyed lock covering every entity name and every
-            # relationship endpoint this batch will write. Keys collide with
-            # the per-entity and sorted([src, tgt]) edge locks held by the
-            # doc-ingest pipeline (operate.py:_locked_process_entity_name and
-            # _locked_process_edges) in the same namespace, so a concurrent
-            # insert_custom_kg waits behind an in-flight document ingest
-            # rather than racing it. Two concurrent custom-KG inserts that
-            # touch overlapping entities likewise mutually exclude here.
-            # An empty batch skips the lock entirely — nothing to serialise on.
+            # 构建粗粒度存储键级锁的键名集合 (lock_key_set)。
+            # 为了防止并行插入同一个实体/边产生数据写冲突，通过收集所有涉及的实体名，后续给它们加上异步排他锁。
             lock_key_set: set[str] = {entity_name for entity_name, _ in entity_nodes}
             for relationship_data in deduped_relationships.values():
                 lock_key_set.add(relationship_data["src_id"])
                 lock_key_set.add(relationship_data["tgt_id"])
 
+            # 确定当前隔离的 Workspace，如果指定了工作区，则将 GraphDB 的锁命名空间进行隔离，防范干扰。
             workspace = self.workspace or ""
             namespace = f"{workspace}:GraphDB" if workspace else "GraphDB"
 
+            # 定义一个内部异步函数，集中执行具体的底层写入。
             async def _do_graph_and_vdb_writes() -> None:
-                # Batch insert entities (reduces N serial awaits to 1)
+                # 1. 批量写入实体节点到图数据库中。
                 if entity_nodes:
                     await self.chunk_entity_relation_graph.upsert_nodes_batch(
                         entity_nodes
                     )
 
-                # Insert relationships into knowledge graph (batch for performance)
+                # 2. 批量将关系边写入图谱。
                 all_relationships_data: list[dict[str, str]] = []
                 edge_list: list[tuple[str, str, dict[str, str]]] = []
 
-                # Batch check which relationship endpoints exist (1 await instead of 2M)
+                # 提取所有关系两端节点的唯一标识。
                 needed_node_ids: set[str] = set()
                 for relationship_data in deduped_relationships.values():
                     needed_node_ids.add(relationship_data["src_id"])
                     needed_node_ids.add(relationship_data["tgt_id"])
 
+                # 批量检测这些节点是否已经在图数据库中存在。
                 existing_nodes = await self.chunk_entity_relation_graph.has_nodes_batch(
                     list(needed_node_ids)
                 )
 
-                # Create missing nodes in batch
+                # 对于关系中涉及、但在图数据库中缺失的节点，自动构建 UNKNOWN 占位节点，防止由于缺少顶点导致边无法建立。
                 missing_nodes: list[tuple[str, dict[str, str]]] = []
                 for relationship_data in deduped_relationships.values():
                     src_id = relationship_data["src_id"]
@@ -1932,6 +2280,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                             f"Relationship from '{src_id}' to '{tgt_id}' has an UNKNOWN source_id. Please check the source mapping."
                         )
 
+                    # 遍历源节点和目标节点，如果它们都不在已有节点集合中，就批量创建占位顶点。
                     for need_insert_id in [src_id, tgt_id]:
                         if need_insert_id not in existing_nodes:
                             missing_nodes.append(
@@ -1951,6 +2300,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
 
                     normalized_src_id, normalized_tgt_id = sorted((src_id, tgt_id))
 
+                    # 关系边的属性字典。
                     edge_data = {
                         "weight": relationship_data.get("weight", 1.0),
                         "description": relationship_data["description"],
@@ -1959,8 +2309,10 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                         "file_path": file_path,
                         "created_at": int(time.time()),
                     }
+                    # 边的存储结构为 (起点, 终点, 边属性字典)。
                     edge_list.append((src_id, tgt_id, edge_data))
 
+                    # 记录扁平的关系列表。
                     all_relationships_data.append(
                         {
                             "src_id": normalized_src_id,
@@ -1974,17 +2326,18 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                         }
                     )
 
-                # Batch insert missing placeholder nodes
+                # 批量更新缺失的占位顶点。
                 if missing_nodes:
                     await self.chunk_entity_relation_graph.upsert_nodes_batch(
                         missing_nodes
                     )
 
-                # Batch insert edges
+                # 批量更新所有的边。
                 if edge_list:
                     await self.chunk_entity_relation_graph.upsert_edges_batch(edge_list)
 
-                # Insert entities and relationships into vector storage (parallel)
+                # 3. 异步构建并并行写入实体和关系的向量空间数据。
+                # 实体向量内容为：名称 + 描述。
                 data_for_entities_vdb = {
                     compute_mdhash_id(dp["entity_name"], prefix="ent-"): {
                         "content": dp["entity_name"] + "\n" + dp["description"],
@@ -1997,6 +2350,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     for dp in all_entities_data
                 }
 
+                # 关系向量内容为：关键词 + 两端节点名 + 关系描述。
                 data_for_rels_vdb = {
                     compute_mdhash_id(dp["src_id"] + dp["tgt_id"], prefix="rel-"): {
                         "src_id": dp["src_id"],
@@ -2011,6 +2365,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     for dp in all_relationships_data
                 }
 
+                # 过滤出过期的遗留关系ID，用于稍后清理向量数据库中不再需要的旧边索引。
                 legacy_rel_ids_to_delete = sorted(
                     {
                         rel_id
@@ -2021,32 +2376,39 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     }
                 )
 
-                # Parallel VDB upserts (was serial in original)
+                # 并行执行两个向量数据库的 upsert 操作（提高 I/O 效率）。
                 await asyncio.gather(
                     self.entities_vdb.upsert(data_for_entities_vdb),
                     self.relationships_vdb.upsert(data_for_rels_vdb),
                 )
 
+                # 如果有垃圾旧向量需要删除，执行异步删除。
                 if legacy_rel_ids_to_delete:
                     await self.relationships_vdb.delete(legacy_rel_ids_to_delete)
 
+            # 根据需要上锁的实体/边集合 lock_key_set 进行上锁保护。
             if lock_key_set:
                 if entity_nodes or deduped_relationships:
                     update_storage = True
+                # async with get_storage_keyed_lock: 基于键值排序后批量上锁，可以安全排他且防范死锁。
                 async with get_storage_keyed_lock(
                     sorted(lock_key_set),
                     namespace=namespace,
                     enable_logging=False,
                 ):
+                    # 在锁的屏障内安全写入。
                     await _do_graph_and_vdb_writes()
             else:
-                # No entities, no relationships — nothing to serialise on.
+                # 没有任何实体/关系可插入时，直接无锁安全写入。
                 await _do_graph_and_vdb_writes()
 
         except Exception as e:
+            # 捕获意外的失败，记录错误并向上抛出。
             logger.error(f"Error in ainsert_custom_kg: {e}")
             raise
         finally:
+            # finally: 不管是否抛出异常，都会执行的清理快。
+            # 如果存储有更新过（update_storage == True），则调用同步刷盘/持久化逻辑。
             if update_storage:
                 await self._insert_done_with_cleanup()
 
@@ -2080,51 +2442,63 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         param: QueryParam = QueryParam(),
         system_prompt: str | None = None,
     ) -> str | AsyncIterator[str]:
+        """异步查询 - LightRAG 的核心查询方法（推荐使用）
+
+        【查询流程】
+        1. 根据查询模式（local/global/hybrid/mix/naive）检索相关内容
+        2. 将检索到的实体、关系、文本块组装成上下文
+        3. 将上下文 + 用户问题发送给 LLM 生成最终答案
+
+        【查询模式说明】
+        - local: 局部检索，专注于特定实体的相关信息
+        - global: 全局检索，基于社区/摘要的广泛知识检索
+        - hybrid: 混合模式，结合 local 和 global
+        - naive: 纯向量检索，不使用知识图谱
+        - mix: 整合 KG 和向量检索（推荐配合重排序使用）
+
+        参数:
+            query: 用户的问题/查询文本
+            param: 查询参数（包含模式、top_k、token 限制等配置）
+            system_prompt: 自定义系统提示词（控制 LLM 的回答风格）
+
+        返回:
+            - 非流式: 返回字符串（完整答案）
+            - 流式: 返回异步迭代器（逐字输出）
         """
-        Perform a async query (backward compatibility wrapper).
-
-        This function is now a wrapper around aquery_llm that maintains backward compatibility
-        by returning only the LLM response content in the original format.
-
-        Args:
-            query (str): The query to be executed.
-            param (QueryParam): Configuration parameters for query execution.
-            system_prompt (Optional[str]): Custom prompts for fine-tuned control over the system's behavior. Defaults to None, which uses PROMPTS["rag_response"].
-
-        Returns:
-            str | AsyncIterator[str]: The LLM response content.
-                - Non-streaming: Returns str
-                - Streaming: Returns AsyncIterator[str]
-        """
-        # Call the new aquery_llm function to get complete results
+        # 调用新的 aquery_llm 函数获取完整结果
         result = await self.aquery_llm(query, param, system_prompt)
 
-        # Extract and return only the LLM response for backward compatibility
+        # 提取 LLM 响应（向后兼容：只返回 LLM 的回答内容）
         llm_response = result.get("llm_response", {})
 
+        # 根据是否为流式模式返回不同格式
         if llm_response.get("is_streaming"):
-            return llm_response.get("response_iterator")
+            return llm_response.get("response_iterator")  # 流式：返回异步迭代器
         else:
-            return llm_response.get("content", "")
+            return llm_response.get("content", "")  # 非流式：返回完整字符串
+
+    # ==================== 数据检索方法（不调用 LLM，只返回结构化数据） ====================
 
     def query_data(
         self,
         query: str,
         param: QueryParam = QueryParam(),
     ) -> dict[str, Any]:
+        """同步数据检索接口 - 返回结构化检索结果，不经过 LLM 生成答案
+
+        【使用场景】
+        当你只需要获取"系统检索到了哪些实体/关系/文本块"，
+        而不需要 LLM 生成自然语言答案时，使用此方法。
+        例如：前端展示检索结果、调试检索质量等。
+
+        参数:
+            query: 查询文本（用户的问题）
+            param: 查询参数（控制检索行为，与 aquery 相同）
+
+        返回:
+            dict: 结构化的检索结果字典（包含实体、关系、文本块等）
         """
-        Synchronous data retrieval API: returns structured retrieval results without LLM generation.
-
-        This function is the synchronous version of aquery_data, providing the same functionality
-        for users who prefer synchronous interfaces.
-
-        Args:
-            query: Query text for retrieval.
-            param: Query parameters controlling retrieval behavior (same as aquery).
-
-        Returns:
-            dict[str, Any]: Same structured data result as aquery_data.
-        """
+        # 使用 _run_sync 将异步方法包装为同步调用
         return _run_sync(
             lambda: self.aquery_data(query, param),
             sync_name="query_data",
@@ -2137,18 +2511,20 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         query: str,
         param: QueryParam = QueryParam(),
     ) -> dict[str, Any]:
-        """
-        Asynchronous data retrieval API: returns structured retrieval results without LLM generation.
+        """异步数据检索接口 - 返回结构化检索结果，不经过 LLM 生成
 
-        This function reuses the same logic as aquery but stops before LLM generation,
-        returning the final processed entities, relationships, and chunks data that would be sent to LLM.
+        【工作原理】
+        复用与 aquery 相同的检索逻辑，但在 LLM 生成步骤之前停止，
+        直接返回最终处理好的实体、关系和文本块数据。
 
-        Args:
-            query: Query text for retrieval.
-            param: Query parameters controlling retrieval behavior (same as aquery).
+        参数:
+            query: 查询文本
+            param: 查询参数（控制检索行为）
 
-        Returns:
-            dict[str, Any]: Structured data result in the following format:
+        返回:
+            dict: 结构化数据结果，格式如下：
+            - 成功: {"status": "success", "data": {"entities": [...], "relationships": [...], "chunks": [...]}}
+            - 失败: {"status": "failure", "message": "错误描述", "data": {}}
 
             **Success Response:**
             ```python
@@ -2243,87 +2619,99 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             actual data is nested under the 'data' field, with 'status' and 'message'
             fields at the top level.
         """
+        # 构建全局配置字典（包含所有存储实例、LLM 函数、分词器等）
         global_config = self._build_global_config()
 
-        # Create a copy of param to avoid modifying the original
+        # 创建查询参数的副本，避免修改原始参数对象
+        # 【重要】设置 only_need_context=True，表示只需要检索上下文，不需要 LLM 生成答案
         data_param = QueryParam(
-            mode=param.mode,
-            only_need_context=True,  # Skip LLM generation, only get context and data
-            only_need_prompt=False,
-            response_type=param.response_type,
-            stream=False,  # Data retrieval doesn't need streaming
-            top_k=param.top_k,
-            chunk_top_k=param.chunk_top_k,
-            max_entity_tokens=param.max_entity_tokens,
-            max_relation_tokens=param.max_relation_tokens,
-            max_total_tokens=param.max_total_tokens,
-            hl_keywords=param.hl_keywords,
-            ll_keywords=param.ll_keywords,
-            conversation_history=param.conversation_history,
-            user_prompt=param.user_prompt,
-            enable_rerank=param.enable_rerank,
+            mode=param.mode,                    # 检索模式（local/global/hybrid/mix/naive）
+            only_need_context=True,             # 跳过 LLM 生成，只获取上下文和数据
+            only_need_prompt=False,             # 不需要提示词
+            response_type=param.response_type,  # 响应类型
+            stream=False,                       # 数据检索不需要流式输出
+            top_k=param.top_k,                  # 检索的实体/关系数量
+            chunk_top_k=param.chunk_top_k,      # 检索的文本块数量
+            max_entity_tokens=param.max_entity_tokens,    # 实体信息最大 token 数
+            max_relation_tokens=param.max_relation_tokens, # 关系信息最大 token 数
+            max_total_tokens=param.max_total_tokens,      # 总上下文最大 token 数
+            hl_keywords=param.hl_keywords,      # 高层关键词（用于全局检索）
+            ll_keywords=param.ll_keywords,      # 低层关键词（用于局部检索）
+            conversation_history=param.conversation_history,  # 对话历史
+            user_prompt=param.user_prompt,      # 用户自定义提示词
+            enable_rerank=param.enable_rerank,  # 是否启用重排序
         )
 
+        # 初始化查询结果为 None（如果后续没有匹配的模式，则保持 None）
         query_result = None
 
+        # 根据查询模式选择不同的检索策略
         if data_param.mode in ["local", "global", "hybrid", "mix"]:
+            # 知识图谱检索模式：使用实体/关系向量库 + 图存储进行检索
             logger.debug(f"[aquery_data] Using kg_query for mode: {data_param.mode}")
             query_result = await kg_query(
-                query.strip(),
-                self.chunk_entity_relation_graph,
-                self.entities_vdb,
-                self.relationships_vdb,
-                self.text_chunks,
-                data_param,  # Use data_param with only_need_context=True
-                global_config,
-                hashing_kv=self.llm_response_cache,
-                system_prompt=None,
-                chunks_vdb=self.chunks_vdb,
+                query.strip(),                          # 去除首尾空白的查询文本
+                self.chunk_entity_relation_graph,       # 知识图谱存储实例
+                self.entities_vdb,                      # 实体向量数据库
+                self.relationships_vdb,                 # 关系向量数据库
+                self.text_chunks,                       # 文本块 KV 存储
+                data_param,                             # 查询参数（only_need_context=True）
+                global_config,                          # 全局配置
+                hashing_kv=self.llm_response_cache,     # LLM 缓存（用于缓存关键词提取结果）
+                system_prompt=None,                     # 无系统提示词
+                chunks_vdb=self.chunks_vdb,             # 文本块向量数据库（mix 模式用）
             )
         elif data_param.mode == "naive":
+            # 纯向量检索模式：不使用知识图谱，直接搜索文本块向量
             logger.debug(f"[aquery_data] Using naive_query for mode: {data_param.mode}")
             query_result = await naive_query(
-                query.strip(),
-                self.chunks_vdb,
-                data_param,  # Use data_param with only_need_context=True
-                global_config,
-                hashing_kv=self.llm_response_cache,
-                system_prompt=None,
-                text_chunks_db=self.text_chunks,
+                query.strip(),                          # 查询文本
+                self.chunks_vdb,                        # 文本块向量数据库
+                data_param,                             # 查询参数
+                global_config,                          # 全局配置
+                hashing_kv=self.llm_response_cache,     # LLM 缓存
+                system_prompt=None,                     # 无系统提示词
+                text_chunks_db=self.text_chunks,        # 文本块 KV 存储（获取完整文本）
             )
         elif data_param.mode == "bypass":
+            # bypass 模式：跳过所有检索，直接返回空数据
             logger.debug("[aquery_data] Using bypass mode")
-            # bypass mode returns empty data using convert_to_user_format
+            # 使用 convert_to_user_format 将空数据转换为用户友好的格式
             empty_raw_data = convert_to_user_format(
-                [],  # no entities
-                [],  # no relationships
-                [],  # no chunks
-                [],  # no references
-                "bypass",
+                [],  # 无实体
+                [],  # 无关系
+                [],  # 无文本块
+                [],  # 无引用
+                "bypass",  # 模式标识
             )
+            # 创建空的查询结果对象
             query_result = QueryResult(content="", raw_data=empty_raw_data)
         else:
+            # 未知的查询模式，抛出错误
             raise ValueError(f"Unknown mode {data_param.mode}")
 
+        # 处理查询结果
         if query_result is None:
+            # 查询未返回结果（可能是关键词为空或检索无匹配）
             no_result_message = "Query returned no results"
             if data_param.mode == "naive":
                 no_result_message = "No relevant document chunks found."
+            # 构建失败响应
             final_data: dict[str, Any] = {
-                "status": "failure",
-                "message": no_result_message,
-                "data": {},
-                "metadata": {
-                    "failure_reason": "no_results",
-                    "mode": data_param.mode,
+                "status": "failure",          # 状态：失败
+                "message": no_result_message,  # 错误信息
+                "data": {},                    # 空数据
+                "metadata": {                  # 元数据（用于调试）
+                    "failure_reason": "no_results",  # 失败原因
+                    "mode": data_param.mode,          # 使用的查询模式
                 },
             }
             logger.info("[aquery_data] Query returned no results.")
         else:
-            # Extract raw_data from QueryResult
+            # 查询成功，提取原始数据
             final_data = query_result.raw_data or {}
 
-            # Log final result counts - adapt to new data format from convert_to_user_format
+            # 记录最终结果统计信息（实体数、关系数、文本块数）
             if final_data and "data" in final_data:
                 data_section = final_data["data"]
                 entities_count = len(data_section.get("entities", []))
@@ -2335,8 +2723,12 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             else:
                 logger.warning("[aquery_data] No data section found in query result")
 
+        # 查询完成后的清理工作（刷新缓存等）
         await self._query_done()
+        # 返回最终的结构化数据
         return final_data
+
+    # ==================== 完整查询方法（检索 + LLM 生成） ====================
 
     async def aquery_llm(
         self,
@@ -2344,97 +2736,119 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         param: QueryParam = QueryParam(),
         system_prompt: str | None = None,
     ) -> dict[str, Any]:
+        """异步完整查询接口 - 返回结构化检索结果 + LLM 生成的答案
+
+        【与 aquery 的区别】
+        - aquery: 只返回 LLM 的回答文本（字符串）
+        - aquery_llm: 返回完整字典，包含结构化数据 + LLM 回答
+
+        【工作流程】
+        1. 根据查询模式执行检索（kg_query 或 naive_query）
+        2. 将检索结果 + 用户问题发送给 LLM 生成答案
+        3. 返回包含数据和答案的完整响应
+
+        参数:
+            query: 查询文本
+            param: 查询参数（控制检索和 LLM 行为）
+            system_prompt: 可选的自定义系统提示词
+
+        返回:
+            dict: 完整响应，包含:
+            - status: "success" 或 "failure"
+            - data: 结构化检索数据（实体、关系、文本块）
+            - llm_response: {content, response_iterator, is_streaming}
         """
-        Asynchronous complete query API: returns structured retrieval results with LLM generation.
-
-        This function performs a single query operation and returns both structured data and LLM response,
-        based on the original aquery logic to avoid duplicate calls.
-
-        Args:
-            query: Query text for retrieval and LLM generation.
-            param: Query parameters controlling retrieval and LLM behavior.
-            system_prompt: Optional custom system prompt for LLM generation.
-
-        Returns:
-            dict[str, Any]: Complete response with structured data and LLM response.
-        """
+        # 记录调试日志
         logger.debug(f"[aquery_llm] Query param: {param}")
 
+        # 构建全局配置（包含所有存储实例、LLM 函数等）
         global_config = self._build_global_config()
 
         try:
+            # 初始化查询结果
             query_result = None
 
+            # 根据查询模式选择不同的检索策略
             if param.mode in ["local", "global", "hybrid", "mix"]:
+                # 知识图谱检索：使用实体/关系向量库 + 图存储
                 query_result = await kg_query(
-                    query.strip(),
-                    self.chunk_entity_relation_graph,
-                    self.entities_vdb,
-                    self.relationships_vdb,
-                    self.text_chunks,
-                    param,
-                    global_config,
-                    hashing_kv=self.llm_response_cache,
-                    system_prompt=system_prompt,
-                    chunks_vdb=self.chunks_vdb,
+                    query.strip(),                      # 查询文本
+                    self.chunk_entity_relation_graph,   # 知识图谱
+                    self.entities_vdb,                  # 实体向量库
+                    self.relationships_vdb,             # 关系向量库
+                    self.text_chunks,                   # 文本块存储
+                    param,                              # 查询参数
+                    global_config,                      # 全局配置
+                    hashing_kv=self.llm_response_cache, # LLM 缓存
+                    system_prompt=system_prompt,        # 系统提示词
+                    chunks_vdb=self.chunks_vdb,         # 文本块向量库
                 )
             elif param.mode == "naive":
+                # 纯向量检索：直接搜索文本块向量
                 query_result = await naive_query(
-                    query.strip(),
-                    self.chunks_vdb,
-                    param,
-                    global_config,
-                    hashing_kv=self.llm_response_cache,
-                    system_prompt=system_prompt,
-                    text_chunks_db=self.text_chunks,
+                    query.strip(),                      # 查询文本
+                    self.chunks_vdb,                    # 文本块向量库
+                    param,                              # 查询参数
+                    global_config,                      # 全局配置
+                    hashing_kv=self.llm_response_cache, # LLM 缓存
+                    system_prompt=system_prompt,        # 系统提示词
+                    text_chunks_db=self.text_chunks,    # 文本块 KV 存储
                 )
             elif param.mode == "bypass":
-                # Bypass mode: directly use LLM without knowledge retrieval
-                # Apply higher priority to entity/relation summary tasks
+                # bypass 模式：跳过知识检索，直接将问题发送给 LLM
+                # 使用较高的优先级（摘要优先级）调用 LLM
                 use_llm_func = partial(
-                    global_config["role_llm_funcs"]["query"],
-                    _priority=DEFAULT_SUMMARY_PRIORITY,
+                    global_config["role_llm_funcs"]["query"],  # 获取查询角色的 LLM 函数
+                    _priority=DEFAULT_SUMMARY_PRIORITY,        # 设置优先级
                 )
 
+                # 如果未指定流式模式，默认启用流式输出
                 param.stream = True if param.stream is None else param.stream
+                # 调用 LLM 生成回答
                 response = await use_llm_func(
-                    query.strip(),
-                    system_prompt=system_prompt,
-                    history_messages=param.conversation_history,
-                    enable_cot=True,
-                    stream=param.stream,
+                    query.strip(),                          # 用户问题
+                    system_prompt=system_prompt,            # 系统提示词
+                    history_messages=param.conversation_history,  # 对话历史
+                    enable_cot=True,                        # 启用思维链（Chain of Thought）
+                    stream=param.stream,                    # 是否流式输出
                 )
+                # 根据响应类型返回不同格式
                 if type(response) is str:
+                    # 非流式：返回完整字符串
                     return {
                         "status": "success",
                         "message": "Bypass mode LLM non streaming response",
                         "data": {},
                         "metadata": {},
                         "llm_response": {
-                            "content": response,
-                            "response_iterator": None,
-                            "is_streaming": False,
+                            "content": response,           # 完整的回答文本
+                            "response_iterator": None,     # 无迭代器
+                            "is_streaming": False,         # 非流式
                         },
                     }
                 else:
+                    # 流式：返回异步迭代器
                     return {
                         "status": "success",
                         "message": "Bypass mode LLM streaming response",
                         "data": {},
                         "metadata": {},
                         "llm_response": {
-                            "content": None,
-                            "response_iterator": response,
-                            "is_streaming": True,
+                            "content": None,               # 无完整内容
+                            "response_iterator": response, # 异步迭代器（逐字输出）
+                            "is_streaming": True,          # 流式模式
                         },
                     }
             else:
+                # 未知模式，抛出错误
                 raise ValueError(f"Unknown mode {param.mode}")
 
+            # 查询完成后的清理工作（刷新缓存）
             await self._query_done()
 
-            # Check if query_result is None
+            # 检查查询结果是否为空
             if query_result is None:
+                # 检索无结果，返回失败响应 + 默认失败提示
                 return {
                     "status": "failure",
                     "message": "Query returned no results",
@@ -2444,29 +2858,29 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                         "mode": param.mode,
                     },
                     "llm_response": {
-                        "content": PROMPTS["fail_response"],
+                        "content": PROMPTS["fail_response"],  # 预定义的失败提示文本
                         "response_iterator": None,
                         "is_streaming": False,
                     },
                 }
 
-            # Extract structured data from query result
+            # 查询成功：将 LLM 响应附加到结构化数据中
             raw_data = query_result.raw_data or {}
             raw_data["llm_response"] = {
-                "content": query_result.content
+                "content": query_result.content       # 非流式时的完整回答
                 if not query_result.is_streaming
                 else None,
-                "response_iterator": query_result.response_iterator
+                "response_iterator": query_result.response_iterator  # 流式时的迭代器
                 if query_result.is_streaming
                 else None,
-                "is_streaming": query_result.is_streaming,
+                "is_streaming": query_result.is_streaming,  # 是否流式
             }
 
             return raw_data
 
         except Exception as e:
+            # 查询过程中发生异常，返回错误响应
             logger.error(f"Query failed: {e}")
-            # Return error response
             return {
                 "status": "failure",
                 "message": f"Query failed: {str(e)}",
@@ -2485,20 +2899,21 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         param: QueryParam = QueryParam(),
         system_prompt: str | None = None,
     ) -> dict[str, Any]:
+        """同步完整查询接口 - aquery_llm 的同步版本
+
+        【使用场景】
+        当你的代码不是异步环境（没有 async/await）时，使用此方法。
+        功能与 aquery_llm 完全相同，只是调用方式不同。
+
+        参数:
+            query: 查询文本
+            param: 查询参数
+            system_prompt: 可选的系统提示词
+
+        返回:
+            dict: 与 aquery_llm 相同的完整响应格式
         """
-        Synchronous complete query API: returns structured retrieval results with LLM generation.
-
-        This function is the synchronous version of aquery_llm, providing the same functionality
-        for users who prefer synchronous interfaces.
-
-        Args:
-            query: Query text for retrieval and LLM generation.
-            param: Query parameters controlling retrieval and LLM behavior.
-            system_prompt: Optional custom system prompt for LLM generation.
-
-        Returns:
-            dict[str, Any]: Same complete response format as aquery_llm.
-        """
+        # 使用 _run_sync 将异步方法包装为同步调用
         return _run_sync(
             lambda: self.aquery_llm(query, param, system_prompt),
             sync_name="query_llm",
@@ -2507,7 +2922,17 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         )
 
     async def _query_done(self):
+        """查询完成后的清理工作
+
+        刷新 LLM 响应缓存，确保缓存数据持久化到存储后端。
+        【为什么需要这个？】
+        为了提高性能，缓存数据先写入内存缓冲区，
+        查询结束后统一刷新到磁盘/数据库，减少 I/O 次数。
+        """
+        # 通知缓存存储：本批次写入完成，请刷新到持久化存储
         await self.llm_response_cache.index_done_callback()
+
+    # ==================== 删除操作辅助方法 ====================
 
     async def _update_delete_retry_state(
         self,
@@ -2519,95 +2944,133 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         error_message: str | None = None,
         failed: bool,
     ) -> dict[str, Any]:
-        """Persist deletion retry metadata and return the updated status record."""
+        """持久化删除重试元数据，返回更新后的状态记录
+
+        【作用】
+        当删除操作失败时，记录失败信息到文档状态的 metadata 中，
+        这样下次重试时可以知道上次失败在哪个阶段，以及需要清理哪些 LLM 缓存。
+
+        参数:
+            doc_id: 文档 ID
+            doc_status_data: 当前文档状态数据
+            deletion_stage: 删除失败的阶段（如 "delete_chunks"、"delete_entities" 等）
+            doc_llm_cache_ids: 需要清理的 LLM 缓存 ID 列表
+            error_message: 错误信息（失败时提供）
+            failed: 是否失败
+
+        返回:
+            dict: 更新后的文档状态数据
+        """
+        # 获取现有的 metadata（元数据）字典
         metadata = doc_status_data.get("metadata", {})
         if not isinstance(metadata, dict):
-            metadata = {}
+            metadata = {}  # 如果 metadata 不是字典，初始化为空字典
 
+        # 从 metadata 中获取之前保存的 LLM 缓存 ID（用于重试时继续清理）
         backup_cache_ids = normalize_string_list(
             metadata.get("deletion_llm_cache_ids", []),
             context=f"doc {doc_id} metadata.deletion_llm_cache_ids",
         )
+        # 优先使用本次收集的缓存 ID，否则使用之前备份的
         retry_cache_ids = doc_llm_cache_ids or backup_cache_ids
 
-        updated_metadata = dict(metadata)
+        # 构建更新后的 metadata
+        updated_metadata = dict(metadata)  # 复制一份，避免修改原始数据
         if retry_cache_ids:
             updated_metadata["deletion_llm_cache_ids"] = retry_cache_ids
+        # 记录最后一次删除尝试的时间戳（UTC 时间）
         updated_metadata["last_deletion_attempt_at"] = datetime.now(
             timezone.utc
         ).isoformat()
 
+        # 根据是否失败，设置或清除失败标记
         if failed:
-            updated_metadata["deletion_failed"] = True
-            updated_metadata["deletion_failure_stage"] = deletion_stage
+            updated_metadata["deletion_failed"] = True           # 标记删除失败
+            updated_metadata["deletion_failure_stage"] = deletion_stage  # 记录失败阶段
         else:
+            # 成功时清除失败标记
             updated_metadata.pop("deletion_failed", None)
             updated_metadata.pop("deletion_failure_stage", None)
 
+        # 构建完整的更新后状态数据
         updated_status_data = {
-            **doc_status_data,
-            "updated_at": datetime.now(timezone.utc).isoformat(),
-            "metadata": updated_metadata,
-            "error_msg": error_message if failed else "",
+            **doc_status_data,  # 展开原始数据（保留所有原有字段）
+            "updated_at": datetime.now(timezone.utc).isoformat(),  # 更新时间
+            "metadata": updated_metadata,  # 更新后的元数据
+            "error_msg": error_message if failed else "",  # 错误信息（成功时清空）
         }
 
+        # 将更新后的状态写入存储
         await self.doc_status.upsert({doc_id: updated_status_data})
         return updated_status_data
 
     async def _get_existing_llm_cache_ids(self, cache_ids: list[str]) -> list[str]:
-        """Return cache IDs that still exist in cache storage.
+        """返回仍然存在于缓存存储中的缓存 ID
 
-        Some KV storage backends only log delete failures and return without
-        raising, so callers must verify which records still exist after delete.
+        【为什么需要这个方法？】
+        某些 KV 存储后端在删除失败时只记录日志而不抛出异常，
+        所以调用者必须在删除后验证哪些记录仍然存在。
 
-        Returns an empty list immediately if cache storage is unavailable.
-        Callers must check storage availability independently before treating
-        an empty result as a confirmed deletion.
+        参数:
+            cache_ids: 要检查的缓存 ID 列表
+
+        返回:
+            list[str]: 仍然存在的缓存 ID 列表（如果全部删除成功则返回空列表）
         """
+        # 如果没有缓存存储或没有要检查的 ID，直接返回空列表
         if not self.llm_response_cache or not cache_ids:
             return []
 
         try:
+            # 批量查询这些缓存 ID 是否仍然存在
             existing_records = await self.llm_response_cache.get_by_ids(cache_ids)
         except Exception as verification_error:
+            # 查询失败时抛出异常（删除可能已成功，但无法确认）
             raise Exception(
                 f"Failed to verify LLM cache deletion "
                 f"(delete may have succeeded): {verification_error}"
             ) from verification_error
+        # 过滤出仍然存在的缓存 ID（record 不为 None 表示仍存在）
         return [
             cache_id
             for cache_id, record in zip(cache_ids, existing_records)
             if record is not None
         ]
 
+    # ==================== 缓存管理方法 ====================
+
     async def aclear_cache(self) -> None:
-        """Clear all cache data from the LLM response cache storage.
+        """清空所有 LLM 响应缓存
 
-        This method clears all cached LLM responses regardless of mode.
+        【使用场景】
+        - 切换了嵌入模型后，需要清空缓存重新生成
+        - 缓存数据损坏需要重置
+        - 释放存储空间
 
-        Example:
-            # Clear all cache
-            await rag.aclear_cache()
+        示例:
+            await rag.aclear_cache()  # 清空所有缓存
         """
+        # 检查是否配置了缓存存储
         if not self.llm_response_cache:
             logger.warning("No cache storage configured")
             return
 
         try:
-            # Clear all cache using drop method
+            # 使用 drop 方法清空所有缓存数据
             success = await self.llm_response_cache.drop()
             if success:
                 logger.info("Cleared all cache")
             else:
                 logger.warning("Failed to clear all cache")
 
+            # 刷新缓存存储（确保清空操作持久化）
             await self.llm_response_cache.index_done_callback()
 
         except Exception as e:
             logger.error(f"Error while clearing cache: {e}")
 
     def clear_cache(self) -> None:
-        """Synchronous version of aclear_cache."""
+        """同步版本的清空缓存方法 - aclear_cache 的同步包装"""
         return _run_sync(
             lambda: self.aclear_cache(),
             sync_name="clear_cache",
@@ -2615,79 +3078,90 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             owning_loop=self._owning_loop,
         )
 
+    # ==================== 文档状态查询方法 ====================
+
     async def get_docs_by_status(
         self, status: DocStatus
     ) -> dict[str, DocProcessingStatus]:
-        """Get documents by status
+        """根据状态获取文档列表
 
-        Returns:
-            Dict with document id is keys and document status is values
+        【使用场景】
+        查询所有处于特定状态的文档，例如：
+        - 查询所有待处理的文档: get_docs_by_status(DocStatus.PENDING)
+        - 查询所有失败的文档: get_docs_by_status(DocStatus.FAILED)
+
+        参数:
+            status: 文档状态枚举值（PENDING/PROCESSING/PROCESSED/FAILED）
+
+        返回:
+            dict: 文档 ID 为键，文档状态对象为值的字典
         """
         return await self.doc_status.get_docs_by_status(status)
 
     async def aget_docs_by_ids(
         self, ids: str | list[str]
     ) -> dict[str, DocProcessingStatus]:
-        """Retrieves the processing status for one or more documents by their IDs.
+        """根据文档 ID 获取文档处理状态
 
-        Args:
-            ids: A single document ID (string) or a list of document IDs (list of strings).
+        【使用场景】
+        当你知道文档 ID，想查询其处理进度时使用。
+        支持单个 ID 或多个 ID 的批量查询。
 
-        Returns:
-            A dictionary where keys are the document IDs for which a status was found,
-            and values are the corresponding DocProcessingStatus objects. IDs that
-            are not found in the storage will be omitted from the result dictionary.
+        参数:
+            ids: 单个文档 ID（字符串）或多个文档 ID（列表）
+
+        返回:
+            dict: 文档 ID 为键，状态对象为值的字典（未找到的 ID 不会包含在结果中）
         """
+        # 统一处理输入：确保始终是一个 ID 列表
         if isinstance(ids, str):
-            # Ensure input is always a list of IDs for uniform processing
+            # 如果传入的是单个字符串，包装成列表
             id_list = [ids]
         elif (
             ids is None
-        ):  # Handle potential None input gracefully, although type hint suggests str/list
+        ):  # 处理可能的 None 输入（虽然类型提示说不应该）
             logger.warning(
                 "aget_docs_by_ids called with None input, returning empty dict."
             )
             return {}
         else:
-            # Assume input is already a list if not a string
+            # 已经是列表，直接使用
             id_list = ids
 
-        # Return early if the final list of IDs is empty
+        # 如果 ID 列表为空，直接返回空字典
         if not id_list:
             logger.debug("aget_docs_by_ids called with an empty list of IDs.")
             return {}
 
-        # Create tasks to fetch document statuses concurrently using the doc_status storage
+        # 创建并发任务：同时查询所有文档的状态（提高效率）
+        # 【asyncio.gather】并发执行多个异步任务，比逐个等待快得多
         tasks = [self.doc_status.get_by_id(doc_id) for doc_id in id_list]
-        # Execute tasks concurrently and gather the results. Results maintain order.
-        # Type hint indicates results can be DocProcessingStatus or None if not found.
+        # 并发执行所有任务，结果保持与输入相同的顺序
         results_list: list[Optional[DocProcessingStatus]] = await asyncio.gather(*tasks)
 
-        # Build the result dictionary, mapping found IDs to their statuses
+        # 构建结果字典：只包含找到的文档
         found_statuses: dict[str, DocProcessingStatus] = {}
-        # Keep track of IDs for which no status was found (for logging purposes)
-        not_found_ids: list[str] = []
+        not_found_ids: list[str] = []  # 记录未找到的 ID（用于日志）
 
-        # Iterate through the results, correlating them back to the original IDs
+        # 遍历结果，将找到的状态加入字典
         for i, status_obj in enumerate(results_list):
-            doc_id = id_list[
-                i
-            ]  # Get the original ID corresponding to this result index
+            doc_id = id_list[i]  # 获取对应的文档 ID
             if status_obj:
-                # If a status object was returned (not None), add it to the result dict
+                # 找到了状态对象，加入结果
                 found_statuses[doc_id] = status_obj
             else:
-                # If status_obj is None, the document ID was not found in storage
+                # 未找到，记录到未找到列表
                 not_found_ids.append(doc_id)
 
-        # Log a warning if any of the requested document IDs were not found
+        # 如果有未找到的文档，记录警告日志
         if not_found_ids:
             logger.warning(
                 f"Document statuses not found for the following IDs: {not_found_ids}"
             )
 
-        # Return the dictionary containing statuses only for the found document IDs
         return found_statuses
+
+    # ==================== 文档删除核心方法 ====================
 
     async def _purge_doc_chunks_and_kg(
         self,
@@ -2697,55 +3171,39 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         pipeline_status: dict,
         pipeline_status_lock: Any,
     ) -> None:
-        """Remove a document's chunks and clean up its knowledge-graph contributions.
+        """清除文档的文本块并清理其在知识图谱中的贡献
 
-        Used by:
-            - The pipeline resume branch in ``process_document`` when a
-              document whose content is already extracted is re-processed
-              under different ``process_options``: chunks must be wiped and
-              entities/relations rebuilt fresh.
-            - Future deletion paths that want a focused "purge KG only"
-              operation without the LLM-cache / doc_status / full_docs
-              cleanup that ``adelete_by_doc_id`` also performs.
+        【使用场景】
+        - 文档重新处理时（process_options 变更），需要先清除旧的文本块和知识图谱数据
+        - 未来可能的"仅清除知识图谱"操作
 
-        What this method does:
-            1. Reads ``full_entities`` / ``full_relations`` to identify which
-               graph nodes / edges this document contributed to.
-            2. For each affected entity / relation, intersects the doc's
-               ``chunk_ids`` with the union of chunk-tracking entries
-               (``entity_chunks`` / ``relation_chunks``) and graph
-               ``source_id`` lists, then classifies it as either
-               *delete-outright* (no remaining sources) or *rebuild*
-               (still references chunks from other documents).
-            3. Deletes the chunks themselves from ``chunks_vdb`` and
-               ``text_chunks``.
-            4. For *delete-outright* entries: removes the relationship /
-               entity from the graph storage, vector storage, and chunk
-               tracking.
-            5. Calls :py:meth:`_insert_done` to persist graph changes
-               before rebuilding (so the rebuild step sees a consistent
-               state).
-            6. Calls :func:`rebuild_knowledge_from_chunks` to rebuild any
-               *rebuild* entries from their remaining chunks (so other
-               documents that also contributed to the same entity /
-               relation keep their data intact).
-            7. Deletes the per-doc ``full_entities`` / ``full_relations``
-               index rows so subsequent re-extraction starts fresh.
+        【工作流程】
+        1. 读取 full_entities/full_relations 找出该文档贡献了哪些图节点/边
+        2. 对每个受影响的实体/关系，判断是"完全删除"还是"重建"
+           - 完全删除：没有其他文档引用这个实体/关系
+           - 重建：其他文档也引用了，需要用剩余文本块重新生成描述
+        3. 从 chunks_vdb 和 text_chunks 中删除文本块
+        4. 删除"完全删除"类型的关系/实体
+        5. 持久化图变更
+        6. 重建"重建"类型的实体/关系
+        7. 删除每文档的 full_entities/full_relations 索引
 
-        Does NOT touch:
-            - ``doc_status`` / ``full_docs`` records — caller manages those.
-            - ``llm_response_cache`` — orthogonal to KG cleanup.
-            - Pipeline busy-flag — assumes the caller already holds the
-              pipeline (i.e. this runs inside a pipeline run).
+        【不会触及】
+        - doc_status / full_docs 记录（由调用者管理）
+        - llm_response_cache（与知识图谱清理无关）
+        - 管道忙碑标志（假设调用者已持有管道）
 
-        Idempotent: passing an empty ``chunk_ids`` returns immediately
-        without touching storage.
+        参数:
+            doc_id: 文档 ID
+            chunk_ids: 要删除的文本块 ID 列表
+            pipeline_status: 管道状态字典（用于进度报告）
+            pipeline_status_lock: 管道状态锁（防止并发修改）
         """
+        # 如果没有文本块要删除，直接返回（幂等性：多次调用结果相同）
         if not chunk_ids:
             return
 
-        # Set view for membership/intersection checks below (chunk_ids stays a list
-        # so it satisfies the storage delete contract: ``delete(ids: list[str])``).
+        # 创建集合用于快速成员检查（chunk_ids 保持列表以满足存储删除接口要求）
         chunk_ids_set = set(chunk_ids)
 
         # ---- 1. Analyze affected entities/relations from full_entities/full_relations ----
@@ -3111,45 +3569,45 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
     async def adelete_by_doc_id(
         self, doc_id: str, delete_llm_cache: bool = False
     ) -> DeletionResult:
-        """Delete a document and all its related data, including chunks, graph elements.
+        """删除文档及其所有相关数据（文本块、图谱元素、缓存等）
 
-        This method orchestrates a comprehensive deletion process for a given document ID.
-        It ensures that not only the document itself but also all its derived and associated
-        data across different storage layers are removed or rebuiled. If entities or relationships
-        are partially affected, they will be rebuilded using LLM cached from remaining documents.
+        【这是 LightRAG 中最复杂的删除操作】
+        删除一个文档不仅仅是删除文档本身，还需要清理它产生的所有衍生数据：
+        - 文本块（chunks）：文档被分割成的多个小片段
+        - 实体（entities）：从文档中提取的人名、地名、组织等
+        - 关系（relationships）：实体之间的联系
+        - 向量嵌入（embeddings）：用于相似度搜索的数值表示
+        - LLM 缓存：提取实体/关系时的 LLM 响应缓存
 
-        **Concurrency Control Design:**
+        【并发控制设计】
+        为防止数据损坏，此函数实现了基于管道的并发控制：
+        1. 单文档删除：获取管道独占权，防止其他删除并发执行
+        2. 批量删除：加入已有的删除队列，共享管道权限
 
-        This function implements a pipeline-based concurrency control to prevent data corruption:
+        【删除流程（11 个步骤）】
+        1. 获取文档状态和相关数据
+        2. 获取文本块 ID 列表
+        3. 收集 LLM 缓存 ID
+        4. 分析受影响的实体和关系
+        5. 删除文本块
+        6. 删除无剩余来源的关系
+        7. 删除无剩余来源的实体
+        8. 持久化图变更
+        9. 重建仍有剩余来源的实体/关系
+        10. 删除 LLM 缓存（可选）
+        11. 删除文档记录和状态
 
-        1. **Single Document Deletion** (when WE acquire pipeline):
-           - Sets job_name to "Single document deletion" (NOT starting with "deleting")
-           - Prevents other adelete_by_doc_id calls from running concurrently
-           - Ensures exclusive access to graph operations for this deletion
+        参数:
+            doc_id: 要删除的文档唯一标识符
+            delete_llm_cache: 是否删除关联的 LLM 提取缓存（默认 False）
 
-        2. **Batch Document Deletion** (when background_delete_documents acquires pipeline):
-           - Sets job_name to "Deleting {N} Documents" (starts with "deleting")
-           - Allows multiple adelete_by_doc_id calls to join the deletion queue
-           - Each call validates the job name to ensure it's part of a deletion operation
-
-        The validation logic `if not job_name.startswith("deleting") or "document" not in job_name`
-        ensures that:
-        - adelete_by_doc_id can only run when pipeline is idle OR during batch deletion
-        - Prevents concurrent single deletions that could cause race conditions
-        - Rejects operations when pipeline is busy with non-deletion tasks
-
-        Args:
-            doc_id (str): The unique identifier of the document to be deleted.
-            delete_llm_cache (bool): Whether to delete cached LLM extraction results
-                associated with the document. Defaults to False.
-
-        Returns:
-            DeletionResult: An object containing the outcome of the deletion process.
-                - `status` (str): "success", "not_found", "not_allowed", or "fail".
-                - `doc_id` (str): The ID of the document attempted to be deleted.
-                - `message` (str): A summary of the operation's result.
-                - `status_code` (int): HTTP status code (e.g., 200, 404, 403, 500).
-                - `file_path` (str | None): The file path of the deleted document, if available.
+        返回:
+            DeletionResult: 删除结果对象，包含:
+            - status: "success"/"not_found"/"not_allowed"/"fail"
+            - doc_id: 文档 ID
+            - message: 操作结果摘要
+            - status_code: HTTP 状态码（200/404/403/500）
+            - file_path: 文档的文件路径
         """
         # Get pipeline status shared data and lock for validation
         pipeline_status = await get_namespace_data(
@@ -4029,33 +4487,34 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     pipeline_status["history_messages"].append(completion_msg)
                     logger.info(completion_msg)
 
+    # ==================== 实体和关系的 CRUD 操作 ====================
+    # 【CRUD 是什么？】
+    # CRUD = Create(创建) + Read(读取) + Update(更新) + Delete(删除)
+    # 这是对数据进行管理的四种基本操作
+
     async def adelete_by_entity(self, entity_name: str) -> DeletionResult:
-        """Asynchronously delete an entity and all its relationships.
+        """异步删除实体及其所有关系
 
-        Args:
-            entity_name: Name of the entity to delete.
+        【注意】删除实体会同时删除与之相关的所有关系（边）
 
-        Returns:
-            DeletionResult: An object containing the outcome of the deletion process.
+        参数:
+            entity_name: 要删除的实体名称
+
+        返回:
+            DeletionResult: 删除结果对象
         """
+        # 延迟导入（避免循环引用）
         from lightrag.utils_graph import adelete_by_entity
 
         return await adelete_by_entity(
-            self.chunk_entity_relation_graph,
-            self.entities_vdb,
-            self.relationships_vdb,
-            entity_name,
+            self.chunk_entity_relation_graph,  # 知识图谱存储
+            self.entities_vdb,                 # 实体向量库
+            self.relationships_vdb,            # 关系向量库
+            entity_name,                       # 实体名称
         )
 
     def delete_by_entity(self, entity_name: str) -> DeletionResult:
-        """Synchronously delete an entity and all its relationships.
-
-        Args:
-            entity_name: Name of the entity to delete.
-
-        Returns:
-            DeletionResult: An object containing the outcome of the deletion process.
-        """
+        """同步删除实体 - adelete_by_entity 的同步版本"""
         return _run_sync(
             lambda: self.adelete_by_entity(entity_name),
             sync_name="delete_by_entity",
@@ -4066,14 +4525,14 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
     async def adelete_by_relation(
         self, source_entity: str, target_entity: str
     ) -> DeletionResult:
-        """Asynchronously delete a relation between two entities.
+        """异步删除两个实体之间的关系
 
-        Args:
-            source_entity: Name of the source entity.
-            target_entity: Name of the target entity.
+        参数:
+            source_entity: 源实体名称
+            target_entity: 目标实体名称
 
-        Returns:
-            DeletionResult: An object containing the outcome of the deletion process.
+        返回:
+            DeletionResult: 删除结果对象
         """
         from lightrag.utils_graph import adelete_by_relation
 
@@ -4087,15 +4546,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
     def delete_by_relation(
         self, source_entity: str, target_entity: str
     ) -> DeletionResult:
-        """Synchronously delete a relation between two entities.
-
-        Args:
-            source_entity: Name of the source entity.
-            target_entity: Name of the target entity.
-
-        Returns:
-            DeletionResult: An object containing the outcome of the deletion process.
-        """
+        """同步删除关系 - adelete_by_relation 的同步版本"""
         return _run_sync(
             lambda: self.adelete_by_relation(source_entity, target_entity),
             sync_name="delete_by_relation",
@@ -4103,47 +4554,44 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             owning_loop=self._owning_loop,
         )
 
-    async def get_processing_status(self) -> dict[str, int]:
-        """Get current document processing status counts
+    # ==================== 状态查询和信息获取方法 ====================
 
-        Returns:
-            Dict with counts for each status
+    async def get_processing_status(self) -> dict[str, int]:
+        """获取当前文档处理状态统计
+
+        返回:
+            dict: 各状态的文档数量，如 {"PENDING": 5, "PROCESSED": 10, "FAILED": 2}
         """
         return await self.doc_status.get_status_counts()
 
     async def aget_docs_by_track_id(
         self, track_id: str
     ) -> dict[str, DocProcessingStatus]:
-        """Get documents by track_id
+        """根据跟踪 ID 获取文档
 
-        Args:
-            track_id: The tracking ID to search for
+        【什么是 track_id？】
+        track_id 是用于追踪一批相关文档的标识符，
+        例如同一次上传操作的所有文档可以共享同一个 track_id。
 
-        Returns:
-            Dict with document id as keys and document status as values
+        参数:
+            track_id: 跟踪 ID
+
+        返回:
+            dict: 文档 ID 为键，状态对象为值的字典
         """
         return await self.doc_status.get_docs_by_track_id(track_id)
 
     async def get_entity_info(
         self, entity_name: str, include_vector_data: bool = False
     ) -> dict[str, str | None | dict[str, str]]:
-        """Get detailed information of an entity.
+        """获取实体的详细信息
 
-        Args:
-            entity_name: Name of the entity to look up.
-            include_vector_data: DEPRECATED. Attaches a ``vector_data`` field
-                read from the entity vector store. The vector store no longer
-                returns the embedding, so this payload is derived from the
-                graph node (the authoritative source) and duplicates
-                ``graph_data``; the only signal it adds is whether a VDB record
-                exists at all. No LightRAG code path sets this — it is kept for
-                backward compatibility only and may be removed in a future
-                release. For graph/VDB consistency, use the offline
-                ``lightrag-rebuild-vdb`` check instead.
+        参数:
+            entity_name: 要查询的实体名称
+            include_vector_data: 已弃用。是否包含向量数据（现在向量库不再返回嵌入向量）
 
-        Returns:
-            ``{"entity_name", "source_id", "graph_data"}`` (plus a redundant
-            ``"vector_data"`` when ``include_vector_data`` is True).
+        返回:
+            dict: 包含 {"entity_name", "source_id", "graph_data"} 的字典
         """
         from lightrag.utils_graph import get_entity_info
 
@@ -4157,24 +4605,15 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
     async def get_relation_info(
         self, src_entity: str, tgt_entity: str, include_vector_data: bool = False
     ) -> dict[str, str | None | dict[str, str]]:
-        """Get detailed information of a relationship.
+        """获取关系的详细信息
 
-        Args:
-            src_entity: Source entity name.
-            tgt_entity: Target entity name.
-            include_vector_data: DEPRECATED. Attaches a ``vector_data`` field
-                read from the relationship vector store. The vector store no
-                longer returns the embedding, so this payload is derived from
-                the graph edge (the authoritative source) and duplicates
-                ``graph_data``; the only signal it adds is whether a VDB record
-                exists at all. No LightRAG code path sets this — it is kept for
-                backward compatibility only and may be removed in a future
-                release. For graph/VDB consistency, use the offline
-                ``lightrag-rebuild-vdb`` check instead.
+        参数:
+            src_entity: 源实体名称
+            tgt_entity: 目标实体名称
+            include_vector_data: 已弃用。是否包含向量数据
 
-        Returns:
-            ``{"src_entity", "tgt_entity", "source_id", "graph_data"}`` (plus a
-            redundant ``"vector_data"`` when ``include_vector_data`` is True).
+        返回:
+            dict: 包含 {"src_entity", "tgt_entity", "source_id", "graph_data"} 的字典
         """
         from lightrag.utils_graph import get_relation_info
 
@@ -4186,6 +4625,8 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             include_vector_data,
         )
 
+    # ==================== 实体和关系的编辑方法 ====================
+
     async def aedit_entity(
         self,
         entity_name: str,
@@ -4193,19 +4634,19 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         allow_rename: bool = True,
         allow_merge: bool = False,
     ) -> dict[str, Any]:
-        """Asynchronously edit entity information.
+        """异步编辑实体信息
 
-        Updates entity information in the knowledge graph and re-embeds the entity in the vector database.
-        Also synchronizes entity_chunks_storage and relation_chunks_storage to track chunk references.
+        更新知识图谱中的实体信息，并重新生成向量嵌入。
+        同时同步 entity_chunks_storage 和 relation_chunks_storage 的引用。
 
-        Args:
-            entity_name: Name of the entity to edit
-            updated_data: Dictionary containing updated attributes, e.g. {"description": "new description", "entity_type": "new type"}
-            allow_rename: Whether to allow entity renaming, defaults to True
-            allow_merge: Whether to merge into an existing entity when renaming to an existing name
+        参数:
+            entity_name: 要编辑的实体名称
+            updated_data: 更新的属性字典，如 {"description": "新描述", "entity_type": "新类型"}
+            allow_rename: 是否允许重命名实体（默认 True）
+            allow_merge: 重命名为已存在的名称时是否合并（默认 False）
 
-        Returns:
-            Dictionary containing updated entity information
+        返回:
+            dict: 更新后的实体信息
         """
         from lightrag.utils_graph import aedit_entity
 
@@ -4228,6 +4669,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         allow_rename: bool = True,
         allow_merge: bool = False,
     ) -> dict[str, Any]:
+        """同步编辑实体 - aedit_entity 的同步版本"""
         return _run_sync(
             lambda: self.aedit_entity(
                 entity_name, updated_data, allow_rename, allow_merge
@@ -4240,18 +4682,17 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
     async def aedit_relation(
         self, source_entity: str, target_entity: str, updated_data: dict[str, Any]
     ) -> dict[str, Any]:
-        """Asynchronously edit relation information.
+        """异步编辑关系信息
 
-        Updates relation (edge) information in the knowledge graph and re-embeds the relation in the vector database.
-        Also synchronizes the relation_chunks_storage to track which chunks reference this relation.
+        更新知识图谱中的关系（边）信息，并重新生成向量嵌入。
 
-        Args:
-            source_entity: Name of the source entity
-            target_entity: Name of the target entity
-            updated_data: Dictionary containing updated attributes, e.g. {"description": "new description", "keywords": "new keywords"}
+        参数:
+            source_entity: 源实体名称
+            target_entity: 目标实体名称
+            updated_data: 更新的属性字典，如 {"description": "新描述", "keywords": "新关键词"}
 
-        Returns:
-            Dictionary containing updated relation information
+        返回:
+            dict: 更新后的关系信息
         """
         from lightrag.utils_graph import aedit_relation
 
@@ -4268,6 +4709,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
     def edit_relation(
         self, source_entity: str, target_entity: str, updated_data: dict[str, Any]
     ) -> dict[str, Any]:
+        """同步编辑关系 - aedit_relation 的同步版本"""
         return _run_sync(
             lambda: self.aedit_relation(source_entity, target_entity, updated_data),
             sync_name="edit_relation",
@@ -4275,19 +4717,21 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             owning_loop=self._owning_loop,
         )
 
+    # ==================== 实体和关系的创建方法 ====================
+
     async def acreate_entity(
         self, entity_name: str, entity_data: dict[str, Any]
     ) -> dict[str, Any]:
-        """Asynchronously create a new entity.
+        """异步创建新实体
 
-        Creates a new entity in the knowledge graph and adds it to the vector database.
+        在知识图谱中创建新实体，并添加到向量数据库。
 
-        Args:
-            entity_name: Name of the new entity
-            entity_data: Dictionary containing entity attributes, e.g. {"description": "description", "entity_type": "type"}
+        参数:
+            entity_name: 新实体的名称
+            entity_data: 实体属性字典，如 {"description": "描述", "entity_type": "类型"}
 
-        Returns:
-            Dictionary containing created entity information
+        返回:
+            dict: 创建的实体信息
         """
         from lightrag.utils_graph import acreate_entity
 
@@ -4302,6 +4746,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
     def create_entity(
         self, entity_name: str, entity_data: dict[str, Any]
     ) -> dict[str, Any]:
+        """同步创建实体 - acreate_entity 的同步版本"""
         return _run_sync(
             lambda: self.acreate_entity(entity_name, entity_data),
             sync_name="create_entity",
@@ -4312,17 +4757,17 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
     async def acreate_relation(
         self, source_entity: str, target_entity: str, relation_data: dict[str, Any]
     ) -> dict[str, Any]:
-        """Asynchronously create a new relation between entities.
+        """异步创建新关系
 
-        Creates a new relation (edge) in the knowledge graph and adds it to the vector database.
+        在知识图谱中创建两个实体之间的关系（边），并添加到向量数据库。
 
-        Args:
-            source_entity: Name of the source entity
-            target_entity: Name of the target entity
-            relation_data: Dictionary containing relation attributes, e.g. {"description": "description", "keywords": "keywords"}
+        参数:
+            source_entity: 源实体名称
+            target_entity: 目标实体名称
+            relation_data: 关系属性字典，如 {"description": "描述", "keywords": "关键词"}
 
-        Returns:
-            Dictionary containing created relation information
+        返回:
+            dict: 创建的关系信息
         """
         from lightrag.utils_graph import acreate_relation
 
@@ -4338,12 +4783,15 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
     def create_relation(
         self, source_entity: str, target_entity: str, relation_data: dict[str, Any]
     ) -> dict[str, Any]:
+        """同步创建关系 - acreate_relation 的同步版本"""
         return _run_sync(
             lambda: self.acreate_relation(source_entity, target_entity, relation_data),
             sync_name="create_relation",
             async_name="acreate_relation",
             owning_loop=self._owning_loop,
         )
+
+    # ==================== 实体合并方法 ====================
 
     async def amerge_entities(
         self,
@@ -4352,25 +4800,25 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         merge_strategy: dict[str, str] = None,
         target_entity_data: dict[str, Any] = None,
     ) -> dict[str, Any]:
-        """Asynchronously merge multiple entities into one entity.
+        """异步合并多个实体为一个实体
 
-        Merges multiple source entities into a target entity, handling all relationships,
-        and updating both the knowledge graph and vector database.
+        【使用场景】
+        当知识图谱中存在重复或相似的实体时，可以将它们合并。
+        例如："北京"、"北京市"、"Beijing" 可以合并为一个实体。
 
-        Args:
-            source_entities: List of source entity names to merge
-            target_entity: Name of the target entity after merging
-            merge_strategy: Merge strategy configuration, e.g. {"description": "concatenate", "entity_type": "keep_first"}
-                Supported strategies:
-                - "concatenate": Concatenate all values (for text fields)
-                - "keep_first": Keep the first non-empty value
-                - "keep_last": Keep the last non-empty value
-                - "join_unique": Join all unique values (for fields separated by delimiter)
-            target_entity_data: Dictionary of specific values to set for the target entity,
-                overriding any merged values, e.g. {"description": "custom description", "entity_type": "PERSON"}
+        参数:
+            source_entities: 要合并的源实体名称列表
+            target_entity: 合并后的目标实体名称
+            merge_strategy: 合并策略配置，如 {"description": "concatenate", "entity_type": "keep_first"}
+                支持的策略:
+                - "concatenate": 拼接所有值（用于文本字段）
+                - "keep_first": 保留第一个非空值
+                - "keep_last": 保留最后一个非空值
+                - "join_unique": 连接所有唯一值
+            target_entity_data: 目标实体的特定值，覆盖合并结果
 
-        Returns:
-            Dictionary containing the merged entity information
+        返回:
+            dict: 合并后的实体信息
         """
         from lightrag.utils_graph import amerge_entities
 
@@ -4393,6 +4841,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         merge_strategy: dict[str, str] = None,
         target_entity_data: dict[str, Any] = None,
     ) -> dict[str, Any]:
+        """同步合并实体 - amerge_entities 的同步版本"""
         return _run_sync(
             lambda: self.amerge_entities(
                 source_entities, target_entity, merge_strategy, target_entity_data
@@ -4402,23 +4851,27 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             owning_loop=self._owning_loop,
         )
 
+    # ==================== 数据导出方法 ====================
+
     async def aexport_data(
         self,
         output_path: str,
         file_format: Literal["csv", "excel", "md", "txt"] = "csv",
         include_vector_data: bool = False,
     ) -> None:
-        """
-        Asynchronously exports all entities, relations, and relationships to various formats.
-        Args:
-            output_path: The path to the output file (including extension).
-            file_format: Output format - "csv", "excel", "md", "txt".
-                - csv: Comma-separated values file
-                - excel: Microsoft Excel file with multiple sheets
-                - md: Markdown tables
-                - txt: Plain text formatted output
-                - table: Print formatted tables to console
-            include_vector_data: Whether to include data from the vector database.
+        """异步导出所有实体、关系到文件
+
+        【使用场景】
+        将知识图谱中的数据导出为常见格式，便于分析或备份。
+
+        参数:
+            output_path: 输出文件路径（包含扩展名）
+            file_format: 输出格式:
+                - "csv": 逗号分隔值文件（可用 Excel 打开）
+                - "excel": Microsoft Excel 文件（多工作表）
+                - "md": Markdown 表格
+                - "txt": 纯文本格式
+            include_vector_data: 是否包含向量数据库的数据
         """
         from lightrag.utils import aexport_data as utils_aexport_data
 
@@ -4437,18 +4890,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         file_format: Literal["csv", "excel", "md", "txt"] = "csv",
         include_vector_data: bool = False,
     ) -> None:
-        """
-        Synchronously exports all entities, relations, and relationships to various formats.
-        Args:
-            output_path: The path to the output file (including extension).
-            file_format: Output format - "csv", "excel", "md", "txt".
-                - csv: Comma-separated values file
-                - excel: Microsoft Excel file with multiple sheets
-                - md: Markdown tables
-                - txt: Plain text formatted output
-                - table: Print formatted tables to console
-            include_vector_data: Whether to include data from the vector database.
-        """
+        """同步导出数据 - aexport_data 的同步版本"""
         _run_sync(
             lambda: self.aexport_data(output_path, file_format, include_vector_data),
             sync_name="export_data",
@@ -4457,13 +4899,14 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         )
 
 
-# `addon_params` is declared as an InitVar on the dataclass so it can still be
-# passed through LightRAG(addon_params=...). InitVars are not stored as
-# instance attributes, which frees the name to be installed here as a property
-# that routes reads/writes through the observable `_addon_params` store.
-# Declaring it as both a dataclass field and a property is not supported by
-# @dataclass, so the property is attached after class creation.
+# ==================== addon_params 属性设置 ====================
+# 【为什么在类定义外部设置属性？】
+# addon_params 在 dataclass 中声明为 InitVar（仅初始化变量），
+# 这样用户可以通过 LightRAG(addon_params=...) 传入参数。
+# InitVar 不会成为实例属性，所以这里用 property 来实现读写控制。
+# property 将读取/写入路由到可观察的 _addon_params 存储，
+# 这样当 addon_params 变化时可以触发相应的更新逻辑。
 LightRAG.addon_params = property(  # type: ignore[attr-defined]
-    LightRAG._get_addon_params,
-    LightRAG._set_runtime_addon_params,
+    LightRAG._get_addon_params,       # getter: 获取 addon_params
+    LightRAG._set_runtime_addon_params,  # setter: 设置 addon_params
 )

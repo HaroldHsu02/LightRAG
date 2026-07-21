@@ -1,15 +1,36 @@
-import warnings
+"""LlamaIndex 集成实现
 
+【文件作用】
+本文件提供 LlamaIndex 框架的集成支持。
+LlamaIndex 是另一个流行的 RAG 框架，
+本模块允许 LightRAG 使用 LlamaIndex 的 LLM 和嵌入模型。
+
+【什么是 LlamaIndex？】
+LlamaIndex 是一个数据框架，用于将私有数据与 LLM 连接。
+它提供了统一的接口来访问各种 LLM 和嵌入模型。
+通过本模块，LightRAG 可以利用 LlamaIndex 生态的所有模型。
+
+【核心函数】
+- configure_llama_index(): 配置 LlamaIndex 设置
+- format_chat_messages(): 将消息转换为 LlamaIndex 格式
+- llama_index_complete_if_cache(): 带缓存的 LLM 调用
+- llama_index_embed(): 文本嵌入
+"""
+
+import warnings  # 警告模块，用于发出弃用警告
+
+# pipmaster: 动态安装依赖库
 import pipmaster as pm
+# 导入 LlamaIndex 的聊天消息类型
 from llama_index.core.llms import (
-    ChatMessage,
-    MessageRole,
-    ChatResponse,
+    ChatMessage,    # 聊天消息类
+    MessageRole,    # 消息角色枚举（user/assistant/system）
+    ChatResponse,   # 聊天响应类
 )
-from typing import Any, List, Optional
-from lightrag.utils import logger
+from typing import Any, List, Optional  # 类型提示
+from lightrag.utils import logger  # LightRAG 日志记录器
 
-# Install required dependencies
+# 检查并安装 llama-index 依赖
 if not pm.is_installed("llama-index"):
     pm.install("llama-index")
 

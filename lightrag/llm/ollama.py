@@ -1,82 +1,137 @@
-from collections.abc import AsyncIterator
-import os
-import re
-import warnings
+"""Ollama LLM 和嵌入接口 —— 本地模型支持
 
+【文件作用】
+本文件实现了与 Ollama 的交互，Ollama 是一个流行的本地 LLM 运行工具：
+- ollama_model_complete(): LLM 文本生成
+- ollama_embed(): 文本嵌入
+
+【什么是 Ollama？】
+Ollama 是一个可以在本地电脑上运行 LLM 的工具，
+支持 Llama、Mistral、Qwen 等开源模型。
+优点：
+- 完全本地运行，无需联网
+- 数据不出本机，隐私安全
+- 免费使用，无 API 费用
+
+【Ollama Cloud】
+Ollama 也提供云服务，模型名以 "-cloud" 或 ":cloud" 结尾的
+会自动使用 Ollama Cloud 主机。
+
+【与 OpenAI 接口的区别】
+- OpenAI: 云服务，需要 API Key，按 Token 计费
+- Ollama: 本地运行，免费，但需要较好的硬件
+"""
+
+# ==================== 导入依赖 ====================
+from collections.abc import AsyncIterator  # 异步迭代器（流式输出）
+import os       # 操作系统接口
+import re       # 正则表达式
+import warnings # 警告
+
+# pipmaster: 自动安装缺少的包
 import pipmaster as pm
 
-# install specific modules
+# 自动安装 ollama 包（如果未安装）
 if not pm.is_installed("ollama"):
     pm.install("ollama")
 
-import ollama
+import ollama  # Ollama Python 客户端
 
+# tenacity: 自动重试库
 from tenacity import (
-    retry,
-    stop_after_attempt,
-    wait_exponential,
-    retry_if_exception_type,
+    retry,                      # 重试装饰器
+    stop_after_attempt,         # 最大重试次数
+    wait_exponential,           # 指数退避
+    retry_if_exception_type,    # 重试条件
 )
+# LightRAG 异常类型
 from lightrag.exceptions import (
-    APIConnectionError,
-    RateLimitError,
-    APITimeoutError,
+    APIConnectionError,   # 连接错误
+    RateLimitError,       # 速率限制
+    APITimeoutError,      # 超时
 )
-from lightrag.api import __api_version__
+from lightrag.api import __api_version__  # API 版本
 
-import numpy as np
-from typing import Any, Optional, Union
+import numpy as np  # 数值计算
+from typing import Any, Optional, Union  # 类型提示
 from lightrag.utils import (
-    wrap_embedding_func_with_attrs,
-    logger,
+    wrap_embedding_func_with_attrs,  # 嵌入函数包装器
+    logger,                          # 日志
 )
 
 
+# ==================== Ollama Cloud 配置 ====================
+# Ollama Cloud 的主机地址
 _OLLAMA_CLOUD_HOST = "https://ollama.com"
+# 云模型后缀模式：匹配 "-cloud" 或 ":cloud" 结尾的模型名
 _CLOUD_MODEL_SUFFIX_PATTERN = re.compile(r"(?:-cloud|:cloud)$")
 
 
 def _coerce_host_for_cloud_model(host: Optional[str], model: object) -> Optional[str]:
+    """为云模型自动选择主机
+
+    【作用】
+    如果模型名以 "-cloud" 或 ":cloud" 结尾，
+    且用户没有指定主机，自动使用 Ollama Cloud 主机。
+
+    参数:
+        host: 用户指定的主机（可能为 None）
+        model: 模型名称
+
+    返回:
+        str | None: 要使用的主机地址
+    """
+    # 用户已指定主机，直接使用
     if host:
         return host
+    # 将模型名转为字符串
     try:
         model_name_str = str(model) if model is not None else ""
     except (TypeError, ValueError, AttributeError) as e:
         logger.warning(f"Failed to convert model to string: {e}, using empty string")
         model_name_str = ""
+    # 检查是否是云模型（以 -cloud 或 :cloud 结尾）
     if _CLOUD_MODEL_SUFFIX_PATTERN.search(model_name_str):
         logger.debug(
             f"Detected cloud model '{model_name_str}', using Ollama Cloud host"
         )
-        return _OLLAMA_CLOUD_HOST
-    return host
+        return _OLLAMA_CLOUD_HOST  # 使用云主机
+    return host  # 返回原值（None 表示使用默认本地主机）
 
 
 def _normalize_ollama_response_format(kwargs: dict) -> None:
-    """Translate OpenAI-style response_format into Ollama's native format field.
+    """将 OpenAI 风格的 response_format 转换为 Ollama 原生格式
 
-    Precedence: an explicit ``format`` value (Ollama's native field) wins over
-    ``response_format`` — if ``format`` is already set, ``response_format`` is
-    dropped silently. Otherwise, ``{"type": "json_object"}`` maps to
-    ``format="json"`` and any other payload is passed through unchanged so
-    callers can supply JSON schemas directly.
+    【作用】
+    LightRAG 内部使用 OpenAI 风格的参数，
+    但 Ollama 使用自己的 format 字段。
+    这个函数负责转换：
+    - {"type": "json_object"} → format="json"
+    - {"type": "json_schema", ...} → format=<schema>
+
+    【优先级】
+    如果已经设置了 format（Ollama 原生字段），
+    则忽略 response_format。
     """
-
+    # 取出 response_format 参数
     response_format = kwargs.pop("response_format", None)
+    # 如果已有 format 或没有 response_format，直接返回
     if kwargs.get("format") is not None or response_format is None:
         return
 
     if isinstance(response_format, dict):
+        # OpenAI 的 json_object 类型 → Ollama 的 "json"
         if response_format.get("type") == "json_object":
             kwargs["format"] = "json"
             return
+        # OpenAI 的 json_schema 类型 → 提取 schema
         if response_format.get("type") == "json_schema":
             json_schema = response_format.get("json_schema")
             if isinstance(json_schema, dict):
                 kwargs["format"] = json_schema.get("schema", json_schema)
                 return
 
-    # Fall back to passing through schema-like payloads for native Ollama support.
+    # 其他情况直接透传（支持 Ollama 原生 schema）
     kwargs["format"] = response_format
 
 

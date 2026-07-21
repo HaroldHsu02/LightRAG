@@ -1,32 +1,60 @@
+"""LightRAG 离线部署缓存下载工具
+
+【文件作用】
+本文件是一个命令行工具，用于下载离线部署所需的缓存文件。
+主要下载 tiktoken 模型的编码文件。
+
+【什么是 tiktoken？】
+tiktoken 是 OpenAI 的分词器库，用于将文本拆分为 token。
+LightRAG 使用它来计算文本的 token 数量（用于分块和截断）。
+tiktoken 第一次使用时会从网上下载编码文件，
+在没有网络的服务器上会失败，所以需要预先下载。
+
+【使用方法】
+    # 下载所有常用模型缓存
+    lightrag-download-cache
+
+    # 指定缓存目录
+    lightrag-download-cache --cache-dir ./offline_cache/tiktoken
+
+    # 只下载特定模型
+    lightrag-download-cache --models gpt-4o-mini gpt-4
+
+【离线部署步骤】
+1. 在有网络的机器上运行本工具下载缓存
+2. 将缓存目录复制到离线服务器
+3. 设置环境变量 TIKTOKEN_CACHE_DIR 指向缓存目录
 """
-Download all necessary cache files for offline deployment.
 
-This module provides a CLI command to download tiktoken model cache files
-for offline environments where internet access is not available.
-"""
-
-import os
-import sys
-from pathlib import Path
+import os   # 操作系统接口（环境变量、路径）
+import sys  # 系统模块（退出程序）
+from pathlib import Path  # 路径操作工具
 
 
-# Known tiktoken encoding names (not model names)
-# These need to be loaded with tiktoken.get_encoding() instead of tiktoken.encoding_for_model()
+# tiktoken 编码名称集合（不是模型名）
+# 这些需要用 tiktoken.get_encoding() 加载
+# 而其他模型名用 tiktoken.encoding_for_model() 加载
 TIKTOKEN_ENCODING_NAMES = {"cl100k_base", "p50k_base", "r50k_base", "o200k_base"}
 
 
 def download_tiktoken_cache(cache_dir: str = None, models: list = None):
-    """Download tiktoken models to local cache
+    """下载 tiktoken 模型编码文件到本地缓存
 
-    Args:
-        cache_dir: Directory to store the cache files. If None, uses tiktoken's default location.
-        models: List of model names or encoding names to download. If None, downloads common ones.
+    【工作原理】
+    tiktoken 在第一次使用某个模型时，会从网上下载对应的编码文件。
+    本工具通过“编码一个测试字符串”来触发下载，
+    这样在离线环境中就不会再需要网络了。
 
-    Returns:
-        Tuple of (success_count, failed_models, actual_cache_dir)
+    参数：
+        cache_dir: 缓存目录路径。None 则使用 tiktoken 默认位置
+        models: 要下载的模型/编码名称列表。None 则下载常用模型
+    返回值：
+        元组 (success_count, failed_models, actual_cache_dir)
+        - success_count: 成功下载数量
+        - failed_models: 失败列表 [(model, error), ...]
     """
-    # If user specified a cache directory, set it BEFORE importing tiktoken
-    # tiktoken reads TIKTOKEN_CACHE_DIR at import time
+    # 如果用户指定了缓存目录，在导入 tiktoken 之前设置环境变量
+    # 因为 tiktoken 在导入时就会读取 TIKTOKEN_CACHE_DIR
     user_specified_cache = cache_dir is not None
 
     if user_specified_cache:

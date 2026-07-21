@@ -1,56 +1,63 @@
 #!/usr/bin/env python3
-"""
-LLM Cache Migration Tool for LightRAG
+"""LightRAG LLM 缓存迁移工具
 
-This tool migrates LLM response cache (default:extract:* and default:summary:*)
-between different KV storage implementations while preserving workspace isolation.
+【文件作用】
+本文件是一个命令行工具，用于在不同 KV 存储后端之间迁移 LLM 响应缓存。
+例如：从 JSON 文件存储迁移到 PostgreSQL 数据库。
 
-Usage:
+【什么是 LLM 缓存？】
+LightRAG 调用 LLM 提取实体/关系时，会缓存 LLM 的回答。
+这样相同文档不需要重复调用 LLM（节省费用和时间）。
+缓存键格式：default:extract:* 和 default:summary:*
+
+【支持的存储后端】
+- JsonKVStorage（JSON 文件）
+- RedisKVStorage（Redis）
+- PGKVStorage（PostgreSQL）
+- MongoKVStorage（MongoDB）
+- OpenSearchKVStorage（OpenSearch）
+
+【使用方法】
     python -m lightrag.tools.migrate_llm_cache
-    # or
-    python lightrag/tools/migrate_llm_cache.py
 
-Supported KV Storage Types:
-    - JsonKVStorage
-    - RedisKVStorage
-    - PGKVStorage
-    - MongoKVStorage
-    - OpenSearchKVStorage
+【典型场景】
+从开发环境（JSON 存储）迁移到生产环境（PostgreSQL）时，
+不想重新处理所有文档，可以用本工具迁移缓存。
 """
 
-import asyncio
-import os
-import sys
-import time
-from typing import Any, Dict, List
-from dataclasses import dataclass, field
-from dotenv import load_dotenv
+import asyncio  # 异步编程库
+import os       # 操作系统接口
+import sys      # 系统模块
+import time     # 时间模块
+from typing import Any, Dict, List  # 类型提示
+from dataclasses import dataclass, field  # 数据类
+from dotenv import load_dotenv  # 加载 .env 环境变量
 
-# Add project root to path for imports
+# 将项目根目录添加到 Python 导入路径
 sys.path.insert(
     0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 )
 
-from lightrag.kg import STORAGE_ENV_REQUIREMENTS
-from lightrag.namespace import NameSpace
-from lightrag.utils import setup_logger
+from lightrag.kg import STORAGE_ENV_REQUIREMENTS  # 存储后端环境变量要求
+from lightrag.namespace import NameSpace  # 存储命名空间
+from lightrag.utils import setup_logger  # 日志设置
 
-# Load environment variables
-# use the .env that is inside the current folder
-# allows to use different .env file for each lightrag instance
-# the OS environment variables take precedence over the .env file
+# 加载 .env 环境变量文件
+# 使用当前目录的 .env，允许每个实例用不同配置
+# 系统环境变量优先于 .env 文件
 load_dotenv(dotenv_path=".env", override=False)
 
-# Setup logger
+# 设置日志输出
 setup_logger("lightrag", level="INFO")
 
-# Storage type configurations
+# ==================== 配置常量 ====================
+# 支持的存储类型（用户通过数字选择）
 STORAGE_TYPES = {
-    "1": "JsonKVStorage",
-    "2": "RedisKVStorage",
-    "3": "PGKVStorage",
-    "4": "MongoKVStorage",
-    "5": "OpenSearchKVStorage",
+    "1": "JsonKVStorage",       # JSON 文件存储
+    "2": "RedisKVStorage",      # Redis 内存数据库
+    "3": "PGKVStorage",         # PostgreSQL
+    "4": "MongoKVStorage",      # MongoDB
+    "5": "OpenSearchKVStorage", # OpenSearch
 }
 
 # Workspace environment variable mapping

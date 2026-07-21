@@ -1,32 +1,72 @@
+"""
+mongo_impl.py - MongoDB 存储实现
+
+【文件作用】
+本文件实现了基于 MongoDB 的多种存储后端：
+- MongoKVStorage: 键值存储（文档、文本块、缓存）
+- MongoVectorDBStorage: 向量存储（实体/关系/文本块嵌入）
+- MongoGraphStorage: 图存储（知识图谱节点和边）
+- MongoDocStatusStorage: 文档状态存储
+
+【什么是 MongoDB？】
+MongoDB 是最流行的 NoSQL 文档数据库，以 JSON 格式存储数据。
+它灵活、可扩展，支持全文搜索和向量搜索（Atlas Vector Search）。
+
+【在 LightRAG 中的作用】
+MongoDB 是 LightRAG 的"全能"存储后端，
+一个数据库就能提供所有四种存储类型的功能。
+
+【核心特性】
+1. 四种存储类型全支持（KV/向量/图/文档状态）
+2. 工作空间通过数据库名称隔离
+3. 自动创建索引
+4. 支持 Atlas Vector Search 向量检索
+"""
+
+# 导入 os - 操作系统接口（读取环境变量）
 import os
+# 导入 re - 正则表达式库
 import re
+# 导入 json - JSON 数据解析和生成
 import json
+# 导入 time - 时间模块（用于时间戳）
 import time
+# 导入 dataclass 装饰器和 field 函数
 from dataclasses import dataclass, field
+# 导入 numpy - 数值计算库（向量操作）
 import numpy as np
+# 导入 configparser - 配置文件解析器
 import configparser
+# 导入 asyncio - Python 异步编程核心库
 import asyncio
 
+# 导入类型提示工具
 from typing import Any, Union, final
 
+# 导入存储抽象基类和数据结构
 from ..base import (
-    BaseGraphStorage,
-    BaseKVStorage,
-    BaseVectorStorage,
-    DocProcessingStatus,
-    DocStatus,
-    DocStatusStorage,
+    BaseGraphStorage,        # 图存储抽象基类
+    BaseKVStorage,           # 键值存储抽象基类
+    BaseVectorStorage,       # 向量存储抽象基类
+    DocProcessingStatus,     # 文档处理状态枚举
+    DocStatus,               # 文档状态数据类
+    DocStatusStorage,        # 文档状态存储抽象基类
 )
+# 导入工具函数
 from ..utils import (
-    logger,
-    compute_mdhash_id,
-    _cooperative_yield,
-    merge_source_ids,
-    validate_workspace,
+    logger,              # 日志记录器
+    compute_mdhash_id,   # 计算 MD5 哈希 ID
+    _cooperative_yield,  # 协作式让出
+    merge_source_ids,    # 合并来源 ID
+    validate_workspace,  # 验证工作空间名称
 )
+# 导入知识图谱数据类型
 from ..types import KnowledgeGraph, KnowledgeGraphNode, KnowledgeGraphEdge
+# 导入常量
 from ..constants import GRAPH_FIELD_SEP, DEFAULT_QUERY_PRIORITY
+# 导入版本号
 from .._version import __version__
+# 导入共享存储工具
 from ..kg.shared_storage import get_data_init_lock, get_namespace_lock
 
 import pipmaster as pm

@@ -1,6 +1,23 @@
-import sys
-import warnings
-from ..utils import verbose_debug
+"""
+zhipu.py - 智谱 AI (GLM) LLM 和嵌入接口
+
+【文件作用】
+本文件实现了与智谱 AI API 的交互：
+- zhipu_complete_if_cache(): LLM 文本生成（带缓存和重试）
+- zhipu_embed(): 文本嵌入（将文本转为向量）
+
+【什么是智谱 AI？】
+智谱 AI 是中国的人工智能公司，提供 GLM 系列大语言模型。
+本文件通过 OpenAI 兼容接口与智谱 AI 交互。
+
+【核心特性】
+1. 自动重试：网络错误时自动重试
+2. 缓存支持：相同 prompt 不重复调用
+3. 流式输出：支持逐字返回
+"""
+import sys  # 系统相关
+import warnings  # 警告
+from ..utils import verbose_debug  # 详细调试工具
 
 if sys.version_info < (3, 9):
     pass

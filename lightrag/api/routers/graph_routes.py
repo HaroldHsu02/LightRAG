@@ -1,23 +1,51 @@
 """
-This module contains all graph-related routes for the LightRAG API.
+graph_routes.py - LightRAG API 知识图谱路由模块
+
+【文件作用】
+本文件包含所有与知识图谱相关的 API 路由：
+- GET /graph/entities - 获取实体列表
+- GET /graph/relations - 获取关系列表
+- GET /graph - 获取完整图谱（节点 + 边）
+- PUT /graph/entities - 更新实体
+- DELETE /graph/entities - 删除实体
+- DELETE /graph/relations - 删除关系
+
+【知识图谱结构】
+- 节点（Node）= 实体（Entity）：如人物、地点、组织
+- 边（Edge）= 关系（Relationship）：如 "属于"、"位于"
 """
 
+# 导入类型提示工具
 from typing import Optional, Dict, Any
+# 导入 traceback - 用于获取异常堆栈信息
 import traceback
+# 导入 FastAPI 组件：
+# - APIRouter: 路由分组器
+# - Depends: 依赖注入
+# - Query: 查询参数
+# - HTTPException: HTTP 异常
 from fastapi import APIRouter, Depends, Query, HTTPException
+# 导入 Pydantic 组件（请求体验证）
 from pydantic import BaseModel, Field, field_validator
 
+# 导入删除结果数据类
 from lightrag.base import DeletionResult
+# 导入日志记录器
 from lightrag.utils import logger
+# 导入认证依赖函数
 from ..utils_api import get_combined_auth_dependency
+# 导入管道忙碌检查函数
 from .document_routes import check_pipeline_busy_or_raise
 
 
+# ==================== 请求数据模型 ====================
+
 class EntityUpdateRequest(BaseModel):
-    entity_name: str
-    updated_data: Dict[str, Any]
-    allow_rename: bool = False
-    allow_merge: bool = False
+    """实体更新请求体"""
+    entity_name: str              # 实体名称
+    updated_data: Dict[str, Any]  # 更新的数据（如描述、类型等）
+    allow_rename: bool = False    # 是否允许重命名实体
+    allow_merge: bool = False     # 是否允许合并实体
 
 
 class RelationUpdateRequest(BaseModel):

@@ -1,17 +1,38 @@
 """
-Module that implements containers for specific LLM bindings.
+binding_options.py - LLM 绑定选项配置模块
 
-This module provides container implementations for various Large Language Model
-bindings and integrations.
+【文件作用】
+本模块实现了各种 LLM 绑定的配置容器。
+每个 LLM 提供者（OpenAI、Ollama、Gemini 等）都有自己的配置选项，
+本文件将它们统一定义为 dataclass，方便配置管理和验证。
+
+【什么是绑定选项？】
+绑定选项是调用 LLM API 时传递的参数，如：
+- temperature: 控制输出随机性
+- max_tokens: 最大输出 token 数
+- top_p: 核采样参数
+每个提供者支持的参数不同，本文件分别定义。
+
+【核心功能】
+1. 为每个 LLM 提供者定义配置 dataclass
+2. 支持从环境变量读取默认值
+3. 支持命令行参数解析
+4. 提供配置验证和规范化
 """
 
+# 导入命令行参数解析工具
 from argparse import ArgumentParser, Namespace
 import argparse
+# 导入 json - 用于解析 JSON 配置
 import json
+# 导入 dataclass 相关工具
 from dataclasses import asdict, dataclass, field
+# 导入类型提示工具
 from typing import Any, ClassVar, List, get_args, get_origin
 
+# 导入环境变量读取工具
 from lightrag.utils import get_env_value
+# 导入默认温度常量
 from lightrag.constants import DEFAULT_TEMPERATURE
 
 

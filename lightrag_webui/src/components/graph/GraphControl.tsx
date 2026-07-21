@@ -1,13 +1,45 @@
+/**
+ * GraphControl.tsx - 知识图谱可视化控制组件
+ *
+ * 【文件作用】
+ * 本组件负责控制知识图谱的可视化渲染，包括：
+ * - 图形布局算法（ForceAtlas2 力导向布局）
+ * - 节点和边的样式配置
+ * - 鼠标/触摸事件处理
+ * - 暗色/亮色主题适配
+ *
+ * 【什么是 ForceAtlas2？】
+ * ForceAtlas2 是一种图布局算法，通过模拟物理力来排列节点：
+ * - 相连的节点互相吸引（像弹簧）
+ * - 所有节点互相排斥（像磁铁同极）
+ * 最终达到一个美观的平衡布局。
+ *
+ * 【什么是 Sigma.js？】
+ * Sigma.js 是一个 WebGL 图可视化库，
+ * 能够高效渲染数千个节点和边。
+ * @react-sigma/core 是它的 React 封装。
+ */
+
+// 导入 react-sigma 核心 Hook：
+// - useRegisterEvents: 注册图形事件（点击、悬停等）
+// - useSetSettings: 设置 Sigma 渲染器配置
+// - useSigma: 获取 Sigma 渲染器实例
 import { useRegisterEvents, useSetSettings, useSigma } from '@react-sigma/core'
+// 导入 graphology 类型定义（图数据结构）
 import { AbstractGraph } from 'graphology-types'
+// 导入 ForceAtlas2 布局算法
 import forceAtlas2 from 'graphology-layout-forceatlas2'
+// 导入 ForceAtlas2 Web Worker 版本（后台线程运行，不阻塞 UI）
 import FA2LayoutSupervisor from 'graphology-layout-forceatlas2/worker'
+// 导入 React Hook
 import { useEffect, useRef } from 'react'
 
+// 导入自定义类型和 Hook
 import { EdgeType, NodeType } from '@/hooks/useLightragGraph'
 import useIsDarkMode from '@/hooks/useIsDarkMode'
 import * as Constants from '@/lib/constants'
 
+// 导入状态管理 Store
 import { useSettingsStore } from '@/stores/settings'
 import { useGraphStore } from '@/stores/graph'
 

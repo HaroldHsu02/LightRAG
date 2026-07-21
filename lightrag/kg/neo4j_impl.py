@@ -298,10 +298,14 @@ class Neo4JStorage(BaseGraphStorage):
                                     f"[{self.workspace}] Failed to create {database} at {URI}"
                                 )
                                 raise e
-
                 if connected:
+                    # 获取当前 workspace 的标签（用做节点隔离的前缀）。
                     workspace_label = self._get_workspace_label()
-                    # Create B-Tree index for entity_id for faster lookups
+                    
+                    # 自动为 entity_id 属性创建 B-Tree 索引。
+                    # 【为什么要创建索引？】
+                    # 在知识图谱中，根据实体名（entity_id）精准检索节点是最频繁的操作。
+                    # 建立索引就像字典的目录，能让数据库直接找到对应节点，而不用进行耗费性能的全局扫描（Full-table Scan）。
                     try:
                         async with self._driver.session(database=database) as session:
                             await session.run(
@@ -315,7 +319,7 @@ class Neo4JStorage(BaseGraphStorage):
                             f"[{self.workspace}] Failed to create B-Tree index: {str(e)}"
                         )
 
-                    # Create full-text index for entity_id for faster text searches
+                    # 自动为 entity_id 属性创建全文索引（Full-text Index），支持快速进行中文/模糊文本搜索。
                     await self._create_fulltext_index(
                         self._driver, self._DATABASE, workspace_label
                     )

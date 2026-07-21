@@ -1,112 +1,157 @@
-from ..utils import verbose_debug, VERBOSE_DEBUG
-import os
-import logging
-import warnings
+"""OpenAI LLM 和嵌入接口 —— LightRAG 的主要 LLM 提供商
 
+【文件作用】
+本文件实现了与 OpenAI API 的所有交互：
+- openai_complete_if_cache(): LLM 文本生成（带缓存和重试）
+- openai_embed(): 文本嵌入（将文本转为向量）
+- gpt_4o_mini_complete(): 预配置的 GPT-4o-mini 完成函数
+
+【核心特性】
+1. 自动重试：网络错误、速率限制、服务器错误时自动重试
+2. 缓存支持：相同的 prompt 不会重复调用 API（省钱）
+3. 流式输出：支持逐字返回结果
+4. Azure 兼容：支持 Azure OpenAI 服务
+5. Langfuse 可观测性：可选的调用跟踪
+
+【什么是 LLM？】
+LLM（Large Language Model，大语言模型）是像 GPT-4 这样的 AI 模型。
+LightRAG 用 LLM 来：
+- 从文本中提取实体和关系（知识图谱构建）
+- 回答用户问题（检索增强生成）
+- 生成摘要
+
+【什么是嵌入（Embedding）？】
+嵌入是将文本转换为数字向量的过程。
+相似的文本会有相似的向量，这样就可以用数学方法计算文本相似度。
+"""
+
+# ==================== 导入依赖 ====================
+from ..utils import verbose_debug, VERBOSE_DEBUG  # 详细调试工具
+import os          # 操作系统接口（环境变量）
+import logging     # 日志模块
+import warnings    # 警告模块
+
+# AsyncIterator: 异步迭代器类型（用于流式输出）
 from collections.abc import AsyncIterator
 
+# pipmaster: 自动安装缺少的 Python 包
 import pipmaster as pm
+# tiktoken: OpenAI 的 Token 计数工具（计算文本有多少个 Token）
 import tiktoken
 
-# install specific modules
+# 自动安装 openai 包（如果未安装）
 if not pm.is_installed("openai"):
     pm.install("openai")
 
+# OpenAI API 异常类型（用于重试逻辑）
 from openai import (
-    APIConnectionError,
-    RateLimitError,
-    APITimeoutError,
-    InternalServerError,
-    BadRequestError,
+    APIConnectionError,   # 网络连接错误
+    RateLimitError,       # 速率限制（调用太频繁）
+    APITimeoutError,      # 请求超时
+    InternalServerError,  # 服务器内部错误（5xx）
+    BadRequestError,      # 请求格式错误（4xx）
 )
+# tenacity: 自动重试库（失败后自动重试，带指数退避）
 from tenacity import (
-    retry,
-    stop_after_attempt,
-    wait_exponential,
-    retry_if_exception_type,
+    retry,                      # 重试装饰器
+    stop_after_attempt,         # 最大重试次数
+    wait_exponential,           # 指数退避等待
+    retry_if_exception_type,    # 指定哪些异常触发重试
 )
+# LightRAG 工具函数
 from lightrag.utils import (
-    wrap_embedding_func_with_attrs,
-    safe_unicode_decode,
-    logger,
+    wrap_embedding_func_with_attrs,  # 嵌入函数包装器（添加维度等属性）
+    safe_unicode_decode,             # 安全的 Unicode 解码
+    logger,                          # 日志记录器
 )
 
-from lightrag.api import __api_version__
+from lightrag.api import __api_version__  # API 版本号
 
-import numpy as np
-import base64
-from typing import Any, Union
+import numpy as np    # 数值计算库（处理向量）
+import base64         # Base64 编码/解码（嵌入数据传输优化）
+from typing import Any, Union  # 类型提示
 
-from dotenv import load_dotenv
+from dotenv import load_dotenv  # 环境变量加载
 
-# Try to import Langfuse for LLM observability (optional)
-# Falls back to standard OpenAI client if not available
-# Langfuse requires proper configuration to work correctly
+# ==================== Langfuse 可观测性（可选） ====================
+# Langfuse 是一个 LLM 调用跟踪工具，可以记录每次 API 调用的详情
+# 如果配置了 Langfuse 环境变量，就用 Langfuse 包装的 OpenAI 客户端
+# 否则用标准的 OpenAI 客户端
 LANGFUSE_ENABLED = False
 try:
-    # Check if required Langfuse environment variables are set
+    # 检查是否配置了 Langfuse 的密钥
     langfuse_public_key = os.environ.get("LANGFUSE_PUBLIC_KEY")
     langfuse_secret_key = os.environ.get("LANGFUSE_SECRET_KEY")
 
-    # Only enable Langfuse if both keys are configured
+    # 只有两个密钥都配置了才启用 Langfuse
     if langfuse_public_key and langfuse_secret_key:
+        # 使用 Langfuse 包装的 AsyncOpenAI（自动记录调用）
         from langfuse.openai import AsyncOpenAI  # type: ignore[import-untyped]
-
         LANGFUSE_ENABLED = True
         logger.info("Langfuse observability enabled for OpenAI client")
     else:
+        # 未配置 Langfuse，使用标准客户端
         from openai import AsyncOpenAI
-
         logger.debug(
             "Langfuse environment variables not configured, using standard OpenAI client"
         )
 except ImportError:
+    # Langfuse 未安装，使用标准客户端
     from openai import AsyncOpenAI
-
     logger.debug("Langfuse not available, using standard OpenAI client")
 
-# use the .env that is inside the current folder
-# allows to use different .env file for each lightrag instance
-# the OS environment variables take precedence over the .env file
+# 加载 .env 环境变量文件
 load_dotenv(dotenv_path=".env", override=False)
 
 
-class InvalidResponseError(Exception):
-    """Custom exception class for triggering retry mechanism"""
+# ==================== 自定义异常类 ====================
 
+
+class InvalidResponseError(Exception):
+    """无效响应异常 —— 触发重试机制
+
+    【作用】
+    当 LLM 返回的响应格式不正确时抛出此异常，
+    触发 tenacity 的自动重试机制。
+    """
     pass
 
 
 class TransientBadRequestError(Exception):
-    """Wrapper to trigger retry on transient HTTP 400 errors.
+    """瞬时 400 错误 —— 触发重试
 
-    Some 400s are not genuine client errors: the OpenAI API (or a proxy in
-    front of it) intermittently returns "We could not parse the JSON body of
-    your request" when the request body is corrupted/truncated in transit.
-    These succeed on retry, so we re-raise them as this retryable type while
-    letting genuine 400s (bad params, content policy, etc.) fail fast.
+    【作用】
+    有些 HTTP 400 错误不是真正的客户端错误：
+    OpenAI API（或其代理）有时会返回"无法解析 JSON 请求体"，
+    这是传输过程中的数据损坏，重试就能成功。
+    真正的 400 错误（参数错误、内容策略等）则不会重试。
     """
-
     pass
 
 
 def _validate_openai_response_format(response_format: Any | None) -> None:
-    """Reject typed structured-output helpers; only wire-format dicts are supported."""
-    if response_format is None or isinstance(response_format, dict):
-        return
+    """验证响应格式参数（只支持字典格式）
 
+    【作用】
+    OpenAI API 支持多种 response_format，但 LightRAG 只支持字典格式。
+    不支持 Pydantic 模型等类型化的结构化输出。
+    """
+    if response_format is None or isinstance(response_format, dict):
+        return  # None 或字典格式都可以
     raise TypeError(
         "openai_complete_if_cache only supports dict response_format payloads; "
         "typed/Pydantic response_format values are not supported."
     )
 
 
-# Module-level cache for tiktoken encodings
+# ==================== 模块级配置 ====================
+
+# tiktoken 编码器缓存（避免重复创建编码器对象）
 _TIKTOKEN_ENCODING_CACHE: dict[str, Any] = {}
 
-# Whether to request base64-encoded embeddings from the API.
-# Base64 is more efficient over the wire; set EMBEDDING_USE_BASE64=false for
-# providers that don't support it (e.g. Yandex Cloud).
+# 是否使用 Base64 编码传输嵌入向量
+# Base64 更高效（减少网络传输量），但某些提供商不支持
+# 设置 EMBEDDING_USE_BASE64=false 可以禁用
 EMBEDDING_USE_BASE64: bool = os.getenv("EMBEDDING_USE_BASE64", "true").lower() in (
     "true",
     "1",
@@ -115,18 +160,26 @@ EMBEDDING_USE_BASE64: bool = os.getenv("EMBEDDING_USE_BASE64", "true").lower() i
 
 
 def _get_tiktoken_encoding_for_model(model: str) -> Any:
-    """Get tiktoken encoding for the specified model with caching.
+    """获取指定模型的 tiktoken 编码器（带缓存）
 
-    Args:
-        model: The model name to get encoding for.
+    【什么是 tiktoken？】
+    tiktoken 是 OpenAI 的 Token 计数工具。
+    LLM 不是按字数计费，而是按 Token 计费。
+    一个 Token 大约等于 3/4 个英文单词或 1-2 个中文字。
 
-    Returns:
-        The tiktoken encoding for the model.
+    参数:
+        model: 模型名称（如 "gpt-4o-mini"）
+
+    返回:
+        tiktoken 编码器对象（用于计算 Token 数量）
     """
+    # 缓存检查：避免重复创建编码器
     if model not in _TIKTOKEN_ENCODING_CACHE:
         try:
+            # 尝试获取模型专用的编码器
             _TIKTOKEN_ENCODING_CACHE[model] = tiktoken.encoding_for_model(model)
         except KeyError:
+            # 模型未知，回退到通用编码器 cl100k_base
             logger.debug(
                 f"Encoding for model '{model}' not found, falling back to cl100k_base"
             )

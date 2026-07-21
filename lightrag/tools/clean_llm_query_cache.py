@@ -1,57 +1,68 @@
 #!/usr/bin/env python3
-"""
-LLM Query Cache Cleanup Tool for LightRAG
+"""LightRAG LLM 查询缓存清理工具
 
-This tool cleans up LLM query cache (mix:*, hybrid:*, local:*, global:*)
-from KV storage implementations while preserving workspace isolation.
+【文件作用】
+本文件是一个命令行工具，用于清理 LLM 查询缓存。
+查询缓存是之前查询的结果缓存，清理后下次查询会重新调用 LLM。
 
-Usage:
+【什么是查询缓存？】
+当你用 LightRAG 查询时，系统会缓存 LLM 的回答。
+下次相同查询时直接返回缓存，不再调用 LLM（省钱省时间）。
+但如果你更新了知识库，旧缓存可能过时，需要清理。
+
+【清理范围】
+清理以下模式的缓存：
+- mix:* - 混合模式查询缓存
+- hybrid:* - 混合检索缓存
+- local:* - 局部检索缓存
+- global:* - 全局检索缓存
+
+【支持的存储后端】
+- JsonKVStorage（JSON 文件存储）
+- RedisKVStorage（Redis 内存数据库）
+- PGKVStorage（PostgreSQL 数据库）
+- MongoKVStorage（MongoDB 数据库）
+- OpenSearchKVStorage（OpenSearch 搜索引擎）
+
+【使用方法】
     python -m lightrag.tools.clean_llm_query_cache
-    # or
-    python lightrag/tools/clean_llm_query_cache.py
-
-Supported KV Storage Types:
-    - JsonKVStorage
-    - RedisKVStorage
-    - PGKVStorage
-    - MongoKVStorage
-    - OpenSearchKVStorage
 """
 
-import asyncio
-import os
-import sys
-import time
-from typing import Any, Dict, List
-from dataclasses import dataclass, field
-from dotenv import load_dotenv
+import asyncio  # 异步编程库
+import os       # 操作系统接口
+import sys      # 系统模块
+import time     # 时间模块（记录时间戳）
+from typing import Any, Dict, List  # 类型提示
+from dataclasses import dataclass, field  # 数据类
+from dotenv import load_dotenv  # 加载 .env 环境变量文件
 
-# Add project root to path for imports
+# 将项目根目录添加到 Python 导入路径
 sys.path.insert(
     0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 )
 
-from lightrag.kg import STORAGE_ENV_REQUIREMENTS
-from lightrag.kg.shared_storage import set_all_update_flags
-from lightrag.namespace import NameSpace
-from lightrag.utils import setup_logger
+from lightrag.kg import STORAGE_ENV_REQUIREMENTS  # 存储后端环境变量要求
+from lightrag.kg.shared_storage import set_all_update_flags  # 设置更新标志
+from lightrag.namespace import NameSpace  # 存储命名空间
+from lightrag.utils import setup_logger  # 日志设置
 
-# Load environment variables
+# 加载 .env 环境变量文件（不覆盖已存在的系统环境变量）
 load_dotenv(dotenv_path=".env", override=False)
 
-# Setup logger
+# 设置日志输出
 setup_logger("lightrag", level="INFO")
 
-# Storage type configurations
+# ==================== 配置常量 ====================
+# 支持的存储类型（用户通过数字选择）
 STORAGE_TYPES = {
-    "1": "JsonKVStorage",
-    "2": "RedisKVStorage",
-    "3": "PGKVStorage",
-    "4": "MongoKVStorage",
-    "5": "OpenSearchKVStorage",
+    "1": "JsonKVStorage",       # JSON 文件存储（默认）
+    "2": "RedisKVStorage",      # Redis 内存数据库
+    "3": "PGKVStorage",         # PostgreSQL 关系数据库
+    "4": "MongoKVStorage",      # MongoDB 文档数据库
+    "5": "OpenSearchKVStorage", # OpenSearch 搜索引擎
 }
 
-# Workspace environment variable mapping
+# 每种存储后端对应的 workspace 环境变量名
 WORKSPACE_ENV_MAP = {
     "PGKVStorage": "POSTGRES_WORKSPACE",
     "MongoKVStorage": "MONGODB_WORKSPACE",
@@ -59,59 +70,67 @@ WORKSPACE_ENV_MAP = {
     "OpenSearchKVStorage": "OPENSEARCH_WORKSPACE",
 }
 
-# Query cache modes
+# 要清理的查询缓存模式
 QUERY_MODES = ["mix", "hybrid", "local", "global"]
 
-# Query cache types
+# 缓存类型：query=查询结果缓存，keywords=关键词提取缓存
 CACHE_TYPES = ["query", "keywords"]
 
-# Default batch size for deletion
+# 每批删除的记录数（避免一次性删除太多导致超时）
 DEFAULT_BATCH_SIZE = 1000
 
-# ANSI color codes for terminal output
-BOLD_CYAN = "\033[1;36m"
-BOLD_RED = "\033[1;31m"
-BOLD_GREEN = "\033[1;32m"
-RESET = "\033[0m"
+# 终端彩色输出代码（让输出更易读）
+BOLD_CYAN = "\033[1;36m"   # 青色加粗
+BOLD_RED = "\033[1;31m"    # 红色加粗
+BOLD_GREEN = "\033[1;32m"  # 绿色加粗
+RESET = "\033[0m"          # 重置颜色
 
 
+# @dataclass: 数据类装饰器，自动生成 __init__ 等方法
 @dataclass
 class CleanupStats:
-    """Cleanup statistics and error tracking"""
+    """清理统计信息 - 记录清理过程的详细数据
 
-    # Count by mode and cache_type before cleanup
+    【属性说明】
+    - counts_before: 清理前每种模式的缓存数量
+    - total_to_delete: 总共要删除的记录数
+    - successfully_deleted: 实际成功删除的数量
+    - errors: 错误记录列表
+    """
+
+    # 清理前统计：{mode: {"query": N, "keywords": M}}
     counts_before: Dict[str, Dict[str, int]] = field(default_factory=dict)
 
-    # Deletion statistics
-    total_to_delete: int = 0
-    total_batches: int = 0
-    successful_batches: int = 0
-    failed_batches: int = 0
-    successfully_deleted: int = 0
-    failed_to_delete: int = 0
+    # 删除统计
+    total_to_delete: int = 0      # 总共要删除的记录数
+    total_batches: int = 0        # 总批次数
+    successful_batches: int = 0   # 成功批次数
+    failed_batches: int = 0       # 失败批次数
+    successfully_deleted: int = 0 # 成功删除的记录数
+    failed_to_delete: int = 0     # 删除失败的记录数
 
-    # Count by mode and cache_type after cleanup
+    # 清理后统计
     counts_after: Dict[str, Dict[str, int]] = field(default_factory=dict)
 
-    # Error tracking
+    # 错误跟踪列表
     errors: List[Dict[str, Any]] = field(default_factory=list)
 
     def add_error(self, batch_idx: int, error: Exception, batch_size: int):
-        """Record batch error"""
+        """记录批次错误信息"""
         self.errors.append(
             {
-                "batch": batch_idx,
-                "error_type": type(error).__name__,
-                "error_msg": str(error),
-                "records_lost": batch_size,
-                "timestamp": time.time(),
+                "batch": batch_idx,           # 批次号
+                "error_type": type(error).__name__,  # 错误类型
+                "error_msg": str(error),      # 错误消息
+                "records_lost": batch_size,   # 丢失的记录数
+                "timestamp": time.time(),     # 发生时间
             }
         )
         self.failed_batches += 1
         self.failed_to_delete += batch_size
 
     def initialize_counts(self):
-        """Initialize count dictionaries"""
+        """初始化计数字典（为每种模式创建初始结构）"""
         for mode in QUERY_MODES:
             self.counts_before[mode] = {"query": 0, "keywords": 0}
             self.counts_after[mode] = {"query": 0, "keywords": 0}

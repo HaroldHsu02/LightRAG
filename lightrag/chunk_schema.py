@@ -1,18 +1,25 @@
-"""Chunk schema helpers shared across the chunking + extraction pipeline.
+"""
+chunk_schema.py - 文本块模式工具函数
 
-Three responsibilities live here so chunker implementations and the pipeline
-both consume identical normalization rules:
+【文件作用】
+本文件提供分块 + 提取管道共享的文本块模式工具。
 
-- :func:`normalize_chunk_heading` collapses the legacy flat
-  ``heading``/``parent_headings``/``level`` triple and the new nested form
-  into the canonical ``{"level", "heading", "parent_headings"}`` dict.
-- :func:`normalize_chunk_sidecar` validates the new ``sidecar`` payload and
-  ensures ``refs`` is always present as a list (single-source items may omit
-  it before normalization; we materialize a single-element list for the
-  storage layer).
-- :func:`strip_internal_multimodal_markup_for_extraction` rewrites
-  ``<cite>`` / ``<drawing>`` / ``<equation>`` markup so the entity-extraction
-  LLM sees a clean text body. The original ``chunk["content"]`` is never
+【三大职责】
+1. normalize_chunk_heading: 规范化标题信息
+   - 将旧版扁平格式和新版嵌套格式统一为标准字典
+
+2. normalize_chunk_sidecar: 验证 sidecar 负载
+   - 确保 refs 始终为列表格式
+
+3. strip_internal_multimodal_markup_for_extraction: 清理多模态标记
+   - 重写 <cite>/<drawing>/<equation> 标记
+   - 让实体提取 LLM 看到干净的文本
+   - 原始 chunk["content"] 不会被修改
+
+【为什么需要这个文件？】
+分块器和管道都需要相同的规范化规则，
+将这些规则集中在一处确保一致性。
+"""
   mutated; the cleaned string is only used to build the extraction prompt.
 
 The clean function is intentionally conservative: it only strips

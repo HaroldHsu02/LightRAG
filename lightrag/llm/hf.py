@@ -1,11 +1,35 @@
+"""
+hf.py - Hugging Face Transformers 本地 LLM 和嵌入接口
+
+【文件作用】
+本文件实现了使用 Hugging Face Transformers 库在本地运行 LLM 和嵌入模型：
+- hf_model_complete_if_cache(): 本地 LLM 文本生成（带缓存和重试）
+- hf_embed(): 本地文本嵌入（将文本转为向量）
+
+【什么是 Hugging Face？】
+Hugging Face 是最大的开源 AI 模型社区，
+Transformers 库提供了数万个预训练模型，
+可以在本地 GPU/CPU 上运行，无需调用外部 API。
+
+【适用场景】
+- 数据隐私要求高，不能发送到外部 API
+- 没有网络连接的环境
+- 需要免费使用（无 API 费用）
+"""
+
+# 导入 copy - 用于创建对象的副本
 import copy
+# 导入 os - 操作系统接口（读取环境变量）
 import os
+# 导入 warnings - 用于发出警告信息
 import warnings
+# 导入 lru_cache - 缓存装饰器（缓存函数结果，避免重复计算）
 from functools import lru_cache
 
-import pipmaster as pm  # Pipmaster for dynamic library install
+# 导入 pipmaster - 自动安装缺失的依赖包
+import pipmaster as pm
 
-# install specific modules
+# 自动安装所需依赖（如果尚未安装）
 if not pm.is_installed("transformers"):
     pm.install("transformers")
 if not pm.is_installed("torch"):

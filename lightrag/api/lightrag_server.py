@@ -1,99 +1,149 @@
-"""
-LightRAG FastAPI Server
+"""LightRAG FastAPI 服务器
+
+【文件作用】
+这是 LightRAG 的 API 服务器主文件，提供 RESTful API 接口。
+基于 FastAPI 框架构建，支持：
+- 文档上传和处理（/documents/*）
+- 知识图谱查询（/query/*）
+- 图谱可视化（/graphs/*）
+- Ollama 兼容 API（/api/generate）
+- WebUI 静态文件服务
+
+【核心组件】
+- FastAPI 应用实例（app）
+- LightRAG 实例（rag）
+- 文档管理器（DocumentManager）
+- 路由注册（document_routes, query_routes, graph_routes）
+
+【启动方式】
+- 开发模式：uvicorn lightrag.api.lightrag_server:app --reload
+- 生产模式：lightrag-server 或 lightrag-gunicorn
 """
 
+# ==================== 导入依赖 ====================
+# FastAPI 核心组件
 from fastapi import FastAPI, Depends, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, FileResponse, HTMLResponse, Response
+# Swagger UI 文档生成工具
 from fastapi.openapi.docs import (
     get_swagger_ui_html,
     get_swagger_ui_oauth2_redirect_html,
 )
-import json
-import os
-import re
-import logging
-import logging.config
-import sys
-import textwrap
-import uvicorn
-import pipmaster as pm
-from typing import Any
+# Python 标准库
+import json       # JSON 序列化/反序列化
+import os         # 操作系统接口（环境变量、文件操作）
+import re         # 正则表达式
+import logging    # 日志模块
+import logging.config  # 日志配置
+import sys        # 系统相关（退出码等）
+import textwrap   # 文本缩进处理
+import uvicorn    # ASGI 服务器（运行 FastAPI 应用）
+import pipmaster as pm  # pip 包管理工具
+from typing import Any  # 类型提示
+# FastAPI 静态文件和重定向
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import RedirectResponse
-from pathlib import Path
-from ascii_colors import ASCIIColors
+from pathlib import Path  # 跨平台路径操作
+from ascii_colors import ASCIIColors  # 终端彩色输出
+# CORS 中间件（跨域资源共享）
 from fastapi.middleware.cors import CORSMiddleware
+# 异步上下文管理器（用于应用生命周期）
 from contextlib import asynccontextmanager
+# 环境变量加载
 from dotenv import load_dotenv
+# API 工具函数
 from lightrag.api.utils_api import (
-    get_combined_auth_dependency,
-    get_auth_status_dependency,
-    display_splash_screen,
-    check_env_file,
+    get_combined_auth_dependency,   # 组合认证依赖
+    get_auth_status_dependency,     # 认证状态依赖
+    display_splash_screen,          # 显示启动画面
+    check_env_file,                 # 检查环境文件
 )
+# 配置模块
 from .config import (
-    global_args,
-    update_uvicorn_mode_config,
-    get_default_host,
-    resolve_asymmetric_embedding_opt_in,
-    PREFIX_ASYMMETRIC_EMBEDDING_BINDINGS,
+    global_args,                    # 全局参数
+    update_uvicorn_mode_config,     # 更新 uvicorn 模式配置
+    get_default_host,               # 获取默认主机
+    resolve_asymmetric_embedding_opt_in,  # 解析非对称嵌入选项
+    PREFIX_ASYMMETRIC_EMBEDDING_BINDINGS,  # 非对称嵌入绑定前缀
 )
-from lightrag.utils import get_env_value
+from lightrag.utils import get_env_value  # 获取环境变量值
+# LightRAG 核心类
 from lightrag import LightRAG, ROLES, RoleLLMConfig, __version__ as core_version
-from lightrag.api import __api_version__
-from lightrag.utils import EmbeddingFunc
+from lightrag.api import __api_version__  # API 版本
+from lightrag.utils import EmbeddingFunc  # 嵌入函数包装器
+# 日志常量
 from lightrag.constants import (
-    DEFAULT_LOG_MAX_BYTES,
-    DEFAULT_LOG_BACKUP_COUNT,
-    DEFAULT_LOG_FILENAME,
+    DEFAULT_LOG_MAX_BYTES,      # 日志文件最大字节数
+    DEFAULT_LOG_BACKUP_COUNT,   # 日志备份数量
+    DEFAULT_LOG_FILENAME,       # 日志文件名
 )
+# 文档路由
 from lightrag.api.routers.document_routes import (
-    DocumentManager,
-    create_document_routes,
+    DocumentManager,            # 文档管理器
+    create_document_routes,     # 创建文档路由
 )
+# 解析器插件和路由
 from lightrag.parser.plugins import load_third_party_parsers
 from lightrag.parser.routing import (
-    parser_rules_from_env,
-    validate_parser_routing_config,
+    parser_rules_from_env,          # 从环境变量加载解析器规则
+    validate_parser_routing_config, # 验证解析器路由配置
 )
 from lightrag.parser.external.mineru.cache import MinerUParserOptions
+# 查询和图谱路由
 from lightrag.api.routers.query_routes import create_query_routes
 from lightrag.api.routers.graph_routes import create_graph_routes
+# Ollama 兼容 API
 from lightrag.api.routers.ollama_api import OllamaAPI
 
+# 日志和调试工具
 from lightrag.utils import logger, set_verbose_debug
+# 共享存储工具（用于管道状态）
 from lightrag.kg.shared_storage import (
-    get_namespace_data,
-    get_default_workspace,
-    # set_default_workspace,
-    cleanup_keyed_lock,
-    finalize_share_data,
+    get_namespace_data,       # 获取命名空间数据
+    get_default_workspace,    # 获取默认工作区
+    cleanup_keyed_lock,       # 清理键控锁
+    finalize_share_data,      # 完成共享数据
 )
+# OAuth2 认证
 from fastapi.security import OAuth2PasswordRequestForm
-from lightrag.api.auth import auth_handler
+from lightrag.api.auth import auth_handler  # 认证处理器
 
-# use the .env that is inside the current folder
-# allows to use different .env file for each lightrag instance
-# the OS environment variables take precedence over the .env file
+# 加载 .env 环境变量文件（当前目录）
+# 允许每个 LightRAG 实例使用不同的 .env 文件
+# 操作系统环境变量优先于 .env 文件
 load_dotenv(dotenv_path=".env", override=False)
 
 
+# ==================== 全局配置 ====================
+# WebUI 标题和描述（从环境变量读取）
 webui_title = os.getenv("WEBUI_TITLE")
 webui_description = os.getenv("WEBUI_DESCRIPTION")
 
-# Global authentication configuration
+# 全局认证配置：检查是否配置了认证账户
 auth_configured = bool(auth_handler.accounts)
 
 
 def _inject_swagger_theme(html: str, theme: str) -> str:
+    """为 Swagger UI 注入主题样式
+
+    【作用】
+    根据主题设置（dark/light/auto）为 Swagger API 文档页面注入 CSS 样式。
+    支持跟随系统主题（auto 模式）。
+
+    参数:
+        html: 原始 HTML 内容
+        theme: 主题名称（"dark"、"light" 或 "auto"）
+
+    返回:
+        str: 注入主题样式后的 HTML
+    """
+    # 验证主题参数，无效值默认为 auto
     if theme not in {"dark", "light"}:
         theme = "auto"
 
-    # The script resolves dark / light / (auto + prefers-color-scheme) into a
-    # single boolean attribute `data-lightrag-docs-dark` on <html>. CSS below
-    # only matches when that attribute is present, so light/auto-light paths
-    # leave Swagger UI's default palette untouched.
+    # 主题脚本：解析 dark/light/auto 为布尔属性 data-lightrag-docs-dark
+    # CSS 只在该属性存在时匹配，因此 light/auto-light 路径保持 Swagger UI 默认调色板
     theme_snippet = textwrap.dedent(
         f"""
         <script>
@@ -1199,26 +1249,42 @@ def check_frontend_build():
 
 
 def create_app(args):
-    # Check frontend build first and get status
+    """创建 FastAPI 应用实例
+
+    【这是 API 服务器的核心工厂函数】
+    负责：
+    1. 检查前端构建状态
+    2. 配置日志和解析器
+    3. 验证 LLM/嵌入绑定配置
+    4. 创建文档管理器
+    5. 设置应用生命周期（启动/关闭）
+    6. 注册所有路由
+
+    参数:
+        args: 命令行参数（包含所有配置选项）
+
+    返回:
+        FastAPI: 配置完成的应用实例
+    """
+    # 检查前端构建状态（WebUI 资源是否存在/过时）
     webui_assets_exist, is_frontend_outdated = check_frontend_build()
 
-    # Create unified API version display with warning symbol if frontend is outdated
+    # 创建统一的 API 版本显示（前端过时添加警告符号）
     api_version_display = (
         f"{__api_version__}⚠️" if is_frontend_outdated else __api_version__
     )
 
-    # Setup logging
+    # 设置日志级别和详细模式
     logger.setLevel(args.log_level)
     set_verbose_debug(args.verbose)
-    # Discover third-party parser engines (``lightrag.parsers`` entry points)
-    # BEFORE validating routing rules, so LIGHTRAG_PARSER may reference them.
+    # 发现第三方解析器引擎（在验证路由规则之前）
     load_third_party_parsers()
     validate_parser_routing_config()
 
-    # Create configuration cache (this will output configuration logs)
+    # 创建配置缓存（输出配置日志）
     config_cache = LLMConfigCache(args)
 
-    # Verify that bindings are correctly setup
+    # 验证 LLM 绑定是否支持
     if args.llm_binding not in [
         "lollms",
         "ollama",
@@ -1229,6 +1295,7 @@ def create_app(args):
     ]:
         raise Exception("llm binding not supported")
 
+    # 验证嵌入绑定是否支持
     if args.embedding_binding not in [
         "lollms",
         "ollama",
@@ -1241,14 +1308,14 @@ def create_app(args):
     ]:
         raise Exception(f"embedding binding '{args.embedding_binding}' not supported")
 
-    # Set default hosts if not provided
+    # 设置默认主机地址（如果未提供）
     if args.llm_binding_host is None:
         args.llm_binding_host = get_default_host(args.llm_binding)
 
     if args.embedding_binding_host is None:
         args.embedding_binding_host = get_default_host(args.embedding_binding)
 
-    # Add SSL validation
+    # SSL 验证（如果启用）
     if args.ssl:
         if not args.ssl_certfile or not args.ssl_keyfile:
             raise Exception(
@@ -1259,86 +1326,96 @@ def create_app(args):
         if not os.path.exists(args.ssl_keyfile):
             raise Exception(f"SSL key file not found: {args.ssl_keyfile}")
 
-    # Check if API key is provided either through env var or args
+    # 检查 API 密钥（环境变量或命令行参数）
     api_key = os.getenv("LIGHTRAG_API_KEY") or args.key
 
-    # Initialize document manager with workspace support for data isolation
+    # 初始化文档管理器（支持工作区数据隔离）
     doc_manager = DocumentManager(args.input_dir, workspace=args.workspace)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        """Lifespan context manager for startup and shutdown events"""
-        # Store background tasks
+        """应用生命周期上下文管理器
+
+        【启动阶段】
+        - 初始化数据库连接
+        - 执行数据迁移
+
+        【关闭阶段】
+        - 清理数据库连接
+        - 完成共享数据
+        """
+        # 存储后台任务
         app.state.background_tasks = set()
 
         try:
-            # Initialize database connections
-            # Note: initialize_storages() now auto-initializes pipeline_status for rag.workspace
+            # 初始化存储连接（自动初始化 pipeline_status）
             await rag.initialize_storages()
 
-            # Data migration regardless of storage implementation
+            # 数据迁移（无论存储实现如何）
             await rag.check_and_migrate_data()
 
             ASCIIColors.green("\nServer is ready to accept connections! 🚀\n")
 
-            yield
+            yield  # 应用运行期间暂停在这里
 
         finally:
-            # Clean up database connections
+            # 清理数据库连接
             await rag.finalize_storages()
 
             if "LIGHTRAG_GUNICORN_MODE" not in os.environ:
-                # Only perform cleanup in Uvicorn single-process mode
+                # Uvicorn 单进程模式：执行清理
                 logger.debug("Unvicorn Mode: finalizing shared storage...")
                 finalize_share_data()
             else:
-                # In Gunicorn mode with preload_app=True, cleanup is handled by on_exit hooks
+                # Gunicorn 模式：清理延迟到主进程
                 logger.debug(
                     "Gunicorn Mode: postpone shared storage finalization to master process"
                 )
 
+    # ==================== 应用配置 ====================
+    # API 描述（显示在 Swagger UI 中）
     base_description = (
         "Providing API for LightRAG core, Web UI and Ollama Model Emulation"
     )
     swagger_description = (
         base_description
-        + (" (API-Key Enabled)" if api_key else "")
+        + (" (API-Key Enabled)" if api_key else "")  # 如果启用了 API 密钥，添加提示
         + "\n\n[View ReDoc documentation](/redoc)"
     )
 
-    # The WebUI mount path is fixed at "/webui" — see
-    # docs/MultiSiteDeployment.md for the rationale.
+    # WebUI 挂载路径固定为 "/webui"（参见 docs/MultiSiteDeployment.md）
     api_prefix = _normalize_api_prefix(getattr(args, "api_prefix", None))
     webui_path = WEBUI_PATH
 
+    # FastAPI 应用参数
     app_kwargs = {
-        "title": "LightRAG Server API",
-        "description": swagger_description,
-        "version": __api_version__,
-        "openapi_url": "/openapi.json",
-        "docs_url": None,  # custom endpoint for offline Swagger support
-        "redoc_url": "/redoc",
-        "root_path": api_prefix if api_prefix else None,
-        "lifespan": lifespan,
+        "title": "LightRAG Server API",      # 应用标题
+        "description": swagger_description,  # 应用描述
+        "version": __api_version__,          # API 版本
+        "openapi_url": "/openapi.json",      # OpenAPI 规范 URL
+        "docs_url": None,                    # 自定义文档端点（支持离线 Swagger）
+        "redoc_url": "/redoc",               # ReDoc 文档 URL
+        "root_path": api_prefix if api_prefix else None,  # 根路径（代理部署）
+        "lifespan": lifespan,                # 生命周期管理器
     }
 
-    # Configure Swagger UI parameters
-    # Enable persistAuthorization and tryItOutEnabled for better user experience
+    # 配置 Swagger UI 参数（提升用户体验）
     app_kwargs["swagger_ui_parameters"] = {
-        "persistAuthorization": True,
-        "tryItOutEnabled": True,
+        "persistAuthorization": True,  # 持久化认证信息
+        "tryItOutEnabled": True,       # 启用"试一试"功能
     }
 
+    # 创建 FastAPI 应用实例
     app = FastAPI(**app_kwargs)
 
-    # Add custom validation error handler for /query/data endpoint
+    # 自定义验证错误处理器（针对 /query/data 端点）
     @app.exception_handler(RequestValidationError)
     async def validation_exception_handler(
         request: Request, exc: RequestValidationError
     ):
-        # Check if this is a request to /query/data endpoint
+        # 检查是否为 /query/data 端点的请求
         if request.url.path.endswith("/query/data"):
-            # Extract error details
+            # 提取错误详情
             error_details = []
             for error in exc.errors():
                 field_path = " -> ".join(str(loc) for loc in error["loc"])
@@ -1346,7 +1423,7 @@ def create_app(args):
 
             error_message = "; ".join(error_details)
 
-            # Return in the expected format for /query/data
+            # 返回 /query/data 期望的格式
             return JSONResponse(
                 status_code=400,
                 content={
@@ -1357,64 +1434,54 @@ def create_app(args):
                 },
             )
         else:
-            # For other endpoints, return the default FastAPI validation error
+            # 其他端点返回默认的 FastAPI 验证错误
             return JSONResponse(status_code=422, content={"detail": exc.errors()})
 
     def get_cors_origins():
-        """Get allowed origins from global_args.
+        """获取允许的 CORS 来源列表
 
-        Returns a list of allowed origins. The wildcard default ["*"] applies
-        only when CORS_ORIGINS is unset (config defaults the value to "*"). An
-        explicitly empty or origin-less value (e.g. CORS_ORIGINS= or a stray
-        comma) fails closed, returning an empty list so that no cross-origin
-        browser access is granted rather than silently widening to "*". Empty
-        entries (e.g. from a trailing comma) are dropped.
+        【CORS（跨域资源共享）】
+        允许浏览器从不同域名访问 API。
+        - "*" 表示允许所有来源（默认）
+        - 显式空值表示禁止跨域访问（安全关闭）
+
+        返回:
+            list: 允许的来源列表
         """
         origins_str = global_args.cors_origins
         if origins_str == "*":
-            return ["*"]
+            return ["*"]  # 允许所有来源
+        # 分割并过滤空条目
         return [origin.strip() for origin in origins_str.split(",") if origin.strip()]
 
-    # Normalize scope["path"] for proxy-strip deployments so the WebUI
-    # Mount (and any other Mount) routes correctly. Added before CORS so it
-    # runs first in the middleware stack — see _RootPathNormalizationMiddleware
-    # docstring.
+    # 如果设置了 API 前缀，添加根路径规范化中间件（代理部署）
     if api_prefix:
         app.add_middleware(_RootPathNormalizationMiddleware)
 
-    # Add CORS middleware
+    # ==================== CORS 中间件配置 ====================
     cors_origins = get_cors_origins()
-    # Per the Fetch spec, the wildcard origin "*" and credentialed requests are
-    # mutually exclusive: a server must not pair "Access-Control-Allow-Origin: *"
-    # with "Access-Control-Allow-Credentials: true". LightRAG authenticates via
-    # the Authorization (Bearer) and X-API-Key request headers, never via cookies
-    # or other ambient credentials, so credentials are only ever meaningful for an
-    # explicit origin allowlist. When origins are wildcarded we therefore disable
-    # credentials to keep the configuration spec-compliant and avoid the permissive
-    # "reflect any origin with credentials" behavior that Starlette would otherwise
-    # apply to cookie-bearing cross-origin requests.
-    #
-    # Starlette treats ANY allow_origins list that contains "*" as allow-all, so we
-    # must test membership rather than exact equality: a mixed config such as
-    # "*,https://app.example.com" is still allow-all and must not enable credentials.
-    # An empty list is a fail-closed (no-origin) config, which also gets no
-    # credentials header.
+    # 根据 Fetch 规范，通配符 "*" 和凭证请求互斥：
+    # 服务器不能将 "Access-Control-Allow-Origin: *" 与
+    # "Access-Control-Allow-Credentials: true" 配对使用。
+    # LightRAG 通过 Authorization (Bearer) 和 X-API-Key 头认证，
+    # 不使用 cookie，因此只有在显式来源白名单时才启用凭证。
     allow_credentials = bool(cors_origins) and "*" not in cors_origins
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=cors_origins,
-        allow_credentials=allow_credentials,
-        allow_methods=["*"],
-        allow_headers=["*"],
+        allow_origins=cors_origins,       # 允许的来源
+        allow_credentials=allow_credentials,  # 是否允许凭证
+        allow_methods=["*"],              # 允许所有 HTTP 方法
+        allow_headers=["*"],              # 允许所有请求头
         expose_headers=[
-            "X-New-Token"
-        ],  # Expose token renewal header for cross-origin requests
+            "X-New-Token"  # 暴露令牌更新头（用于跨域请求）
+        ],
     )
 
-    # Create combined auth dependency for all endpoints
+    # ==================== 认证配置 ====================
+    # 创建组合认证依赖（用于所有端点）
     combined_auth = get_combined_auth_dependency(api_key)
-    # Non-enforcing dependency: reports whether the caller is authenticated so
-    # /health can stay a public liveness probe while gating sensitive config.
+    # 非强制认证依赖：报告调用者是否已认证
+    # （/health 保持公共存活探针，同时限制敏感配置）
     auth_status = get_auth_status_dependency(api_key)
 
     def get_workspace_from_request(request: Request) -> str | None:

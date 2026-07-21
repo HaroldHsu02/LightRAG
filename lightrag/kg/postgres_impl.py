@@ -1,52 +1,82 @@
-import asyncio
-import time
-import hashlib
-import json
-import os
-import re
-import datetime
-from datetime import timezone
-from dataclasses import dataclass, field
-from typing import Any, Awaitable, Callable, TypeVar, Union, final
-import numpy as np
-import configparser
-import ssl
-import itertools
+"""
+postgres_impl.py - PostgreSQL 存储后端实现
 
+【文件作用】
+本文件实现了使用 PostgreSQL 作为 LightRAG 存储后端的全部功能。
+PostgreSQL 是一个功能强大的开源关系型数据库，适合生产环境使用。
+
+本文件提供四种存储实现：
+1. PGKVStorage - 键值存储（LLM 缓存、文本块、文档信息）
+2. PGVectorStorage - 向量存储（实体/关系/文本块的嵌入向量，支持相似度搜索）
+3. PGGraphStorage - 图存储（知识图谱的节点和边，使用 Apache AGE 扩展）
+4. PGDocStatusStorage - 文档状态存储（跟踪文档处理进度）
+
+【什么是 PostgreSQL？】
+PostgreSQL（简称 Postgres）是一个开源的对象-关系型数据库管理系统。
+特点：
+- 支持复杂查询和事务
+- 通过 pgvector 扩展支持向量搜索
+- 通过 Apache AGE 扩展支持图数据库功能
+- 适合大规模生产环境
+
+【在 LightRAG 中的作用】
+- KV 存储：缓存 LLM 回复、存储文本块和文档元数据
+- 向量存储：存储嵌入向量，支持语义相似度搜索
+- 图存储：存储知识图谱（实体和关系）
+- 文档状态：跟踪文档处理流程
+"""
+import asyncio  # 异步编程
+import time  # 时间相关
+import hashlib  # 哈希算法
+import json  # JSON 序列化
+import os  # 操作系统接口
+import re  # 正则表达式
+import datetime  # 日期时间
+from datetime import timezone  # 时区
+from dataclasses import dataclass, field  # 数据类
+from typing import Any, Awaitable, Callable, TypeVar, Union, final  # 类型提示
+import numpy as np  # 数值计算（向量操作）
+import configparser  # 配置文件解析
+import ssl  # SSL/TLS 加密连接
+import itertools  # 迭代工具
+
+# 导入 LightRAG 类型定义
 from lightrag.types import KnowledgeGraph, KnowledgeGraphNode, KnowledgeGraphEdge
 
+# 导入 tenacity 重试库（数据库操作失败时自动重试）
 from tenacity import (
-    AsyncRetrying,
-    RetryCallState,
-    retry,
-    retry_if_exception,
-    retry_if_exception_type,
-    stop_after_attempt,
-    wait_exponential,
-    wait_fixed,
+    AsyncRetrying,  # 异步重试
+    RetryCallState,  # 重试状态
+    retry,  # 重试装饰器
+    retry_if_exception,  # 自定义重试条件
+    retry_if_exception_type,  # 按异常类型重试
+    stop_after_attempt,  # 停止条件：最大尝试次数
+    wait_exponential,  # 等待策略：指数退避
+    wait_fixed,  # 等待策略：固定时间
 )
 
+# 导入 LightRAG 基类和类型
 from ..base import (
-    BaseGraphStorage,
-    BaseKVStorage,
-    BaseVectorStorage,
-    DocProcessingStatus,
-    DocStatus,
-    DocStatusStorage,
+    BaseGraphStorage,  # 图存储基类
+    BaseKVStorage,  # 键值存储基类
+    BaseVectorStorage,  # 向量存储基类
+    DocProcessingStatus,  # 文档处理状态
+    DocStatus,  # 文档状态枚举
+    DocStatusStorage,  # 文档状态存储基类
 )
-from ..constants import DEFAULT_QUERY_PRIORITY
-from ..exceptions import DataMigrationError
-from ..namespace import NameSpace, is_namespace
+from ..constants import DEFAULT_QUERY_PRIORITY  # 默认查询优先级
+from ..exceptions import DataMigrationError  # 数据迁移错误
+from ..namespace import NameSpace, is_namespace  # 命名空间工具
 from ..utils import (
-    logger,
-    compute_mdhash_id,
-    _cooperative_yield,
-    performance_timing_log,
-    validate_workspace,
+    logger,  # 日志记录器
+    compute_mdhash_id,  # MD5 哈希 ID 计算
+    _cooperative_yield,  # 协作式让出
+    performance_timing_log,  # 性能计时日志
+    validate_workspace,  # 工作空间验证
 )
-from ..kg.shared_storage import get_data_init_lock, get_namespace_lock
+from ..kg.shared_storage import get_data_init_lock, get_namespace_lock  # 共享存储锁
 
-import pipmaster as pm
+import pipmaster as pm  # 自动安装依赖
 
 if not pm.is_installed("asyncpg"):
     pm.install("asyncpg")

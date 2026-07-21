@@ -1,10 +1,22 @@
 """
-Gemini LLM binding for LightRAG.
+gemini.py - Google Gemini LLM 和嵌入接口
 
-This module provides asynchronous helpers that adapt Google's Gemini models
-to the same interface used by the rest of the LightRAG LLM bindings. The
-implementation mirrors the OpenAI helpers while relying on the official
-``google-genai`` client under the hood.
+【文件作用】
+本文件实现了与 Google Gemini API 的交互：
+- gemini_complete_if_cache(): LLM 文本生成（带缓存和重试）
+- gemini_embed(): 文本嵌入（将文本转为向量）
+- gemini_2_flash_complete(): 预配置的 Gemini 2.0 Flash 完成函数
+
+【什么是 Gemini？】
+Gemini 是 Google 开发的大语言模型系列，
+包括 Gemini Pro、Gemini Flash 等不同规格。
+本文件使用官方 google-genai 客户端库与 Gemini API 交互。
+
+【核心特性】
+1. 自动重试：网络错误、速率限制时自动重试
+2. 缓存支持：相同 prompt 不重复调用 API
+3. 流式输出：支持逐字返回结果
+4. 多模态：支持图片+文本输入
 """
 
 from __future__ import annotations

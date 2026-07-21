@@ -1,115 +1,144 @@
-"""Document ingestion pipeline mixin for the LightRAG class.
+"""文档摄入管道混入类（Pipeline Mixin）
 
-This module isolates the document parse/enqueue/extraction pipeline so that
-``lightrag.py`` stays focused on storage management, querying, and editing.
-The mixin is wired into :class:`lightrag.LightRAG` via multiple inheritance
-and relies on attributes/methods that the main class provides
-(``self.full_docs``, ``self.doc_status``, ``self.tokenizer``,
-``self.parse_native``-related fields, ``self._insert_done``,
-``self._process_extract_entities``, etc.).
+【文件作用】
+这是 LightRAG 的文档处理管道模块，负责文档的解析、入队和提取流程。
+它将文档处理逻辑从 lightrag.py 中分离出来，使主类专注于存储管理、查询和编辑。
+
+【核心流程】
+1. 文档入队（apipeline_enqueue_documents）：接收新文档，检查重复，写入状态
+2. 文档处理（apipeline_process_enqueue_documents）：解析、分块、提取实体/关系
+3. 错误处理（apipeline_process_error_documents）：重试失败的文档
+
+【混入类模式】
+本模块通过多重继承混入到 LightRAG 类中：
+LightRAG → _RoleLLMMixin → _StorageMigrationMixin → _PipelineMixin → object
+它依赖主类提供的属性/方法（如 self.full_docs、self.doc_status、self.tokenizer 等）。
 """
 
+# 启用延迟注解求值（允许在类型提示中使用前向引用）
 from __future__ import annotations
 
+# 导入 asyncio - Python 异步编程核心库
 import asyncio
+# 导入 base64 - 用于 Base64 编码/解码（处理二进制文件）
 import base64
+# 导入 inspect - 用于检查函数签名（兼容旧版测试替身）
 import inspect
+# 导入 json - 用于解析和生成 JSON 数据
 import json
 
+# 导入 json_repair - 修复格式不正确的 JSON（LLM 输出有时不是标准 JSON）
 import json_repair
+# 导入 mimetypes - 用于根据文件扩展名推断 MIME 类型
 import mimetypes
+# 导入 os - 操作系统接口（文件操作、环境变量等）
 import os
+# 导入 re - 正则表达式库
 import re
+# 导入 time - 时间模块（用于时间戳和性能计时）
 import time
+# 导入 traceback - 用于获取详细的异常堆栈信息
 import traceback
+# 导入 dataclass 装饰器 - 用于创建数据类
 from dataclasses import dataclass
+# 导入日期时间工具
 from datetime import datetime, timezone
+# 导入 Path - 跨平台文件路径操作
 from pathlib import Path
+# 导入类型提示工具
 from typing import Any
 
+# 从基础模块导入文档状态相关类
 from lightrag.base import DocProcessingStatus, DocStatus
+# 从常量模块导入文档格式和目录名常量
 from lightrag.constants import (
-    FULL_DOCS_FORMAT_LIGHTRAG,
-    FULL_DOCS_FORMAT_PENDING_PARSE,
-    FULL_DOCS_FORMAT_RAW,
-    PARSED_DIR_NAME,
+    FULL_DOCS_FORMAT_LIGHTRAG,       # LightRAG 文档格式
+    FULL_DOCS_FORMAT_PENDING_PARSE,  # 待解析文档格式
+    FULL_DOCS_FORMAT_RAW,            # 原始文档格式
+    PARSED_DIR_NAME,                 # 解析结果目录名
 )
+# 从异常模块导入自定义异常
 from lightrag.exceptions import (
-    MultimodalAnalysisError,
-    PipelineCancelledException,
-    IndexFlushError,
+    MultimodalAnalysisError,     # 多模态分析错误
+    PipelineCancelledException,  # 管道取消异常
+    IndexFlushError,             # 索引刷新错误
 )
+# 从共享存储导入命名空间工具（用于并发控制）
 from lightrag.kg.shared_storage import get_namespace_data, get_namespace_lock
+# 从 operate 模块导入合并函数
 from lightrag.operate import merge_nodes_and_edges
+# 从解析器模块导入解析上下文
 from lightrag.parser.base import ParseContext
+# 从解析器注册表导入工具
 from lightrag.parser.registry import (
-    get_parser,
-    parser_specs_snapshot,
-    supported_parser_engines,
-    suffix_capabilities,
+    get_parser,                  # 获取解析器实例
+    parser_specs_snapshot,       # 解析器规格快照
+    supported_parser_engines,    # 支持的解析引擎
+    suffix_capabilities,         # 后缀能力映射
 )
+# 从解析器路由模块导入工具
 from lightrag.parser.routing import (
-    parser_suffix,
-    resolve_file_parser_directives,
-    resolve_stored_document_parser_engine,
+    parser_suffix,                          # 解析器后缀
+    resolve_file_parser_directives,         # 解析文件解析器指令
+    resolve_stored_document_parser_engine,  # 解析存储文档的解析引擎
 )
+# 从工具模块导入各种辅助函数
 from lightrag.utils import (
-    CacheData,
-    _serialize_cache_variant,
-    compute_args_hash,
-    compute_mdhash_id,
-    enforce_chunk_token_limit_before_embedding,
-    generate_cache_key,
-    generate_track_id,
-    get_content_summary,
-    get_env_value,
-    get_llm_cache_identity,
-    handle_cache,
-    logger,
-    repair_vlm_json_escape_damage_nested,
-    sanitize_text_for_encoding,
-    save_to_cache,
-    serialize_llm_cache_identity,
-    strip_control_characters,
+    CacheData,                    # 缓存数据类
+    _serialize_cache_variant,     # 序列化缓存变体
+    compute_args_hash,            # 计算参数哈希
+    compute_mdhash_id,            # 计算 MD5 哈希 ID
+    enforce_chunk_token_limit_before_embedding,  # 嵌入前强制文本块 token 限制
+    generate_cache_key,           # 生成缓存键
+    generate_track_id,            # 生成跟踪 ID
+    get_content_summary,          # 获取内容摘要
+    get_env_value,                # 获取环境变量值
+    get_llm_cache_identity,       # 获取 LLM 缓存标识
+    handle_cache,                 # 处理缓存读取
+    logger,                       # 日志记录器
+    repair_vlm_json_escape_damage_nested,  # 修复 VLM JSON 转义损坏
+    sanitize_text_for_encoding,   # 清理文本以确保编码安全
+    save_to_cache,                # 保存到缓存
+    serialize_llm_cache_identity, # 序列化 LLM 缓存标识
+    strip_control_characters,     # 去除控制字符
 )
+# 从管道工具模块导入辅助函数
 from lightrag.utils_pipeline import (
-    # Re-exported through the pipeline namespace (not used by this module
-    # directly): the parser layer resolves these as ``lightrag.pipeline.<name>``
-    # and the parser CLI / base archive path patch them there.
-    archive_docx_source_after_full_docs_sync,  # noqa: F401
-    parsed_artifact_dir_for,  # noqa: F401
-    archive_source_after_full_docs_sync,
-    build_chunks_dict_from_chunking_result,
-    chunk_fields_from_status_doc,
-    compute_text_content_hash,
-    doc_status_field,
-    doc_status_parse_failure_fields,
-    doc_status_transition_metadata,
-    get_duplicate_doc_by_content_hash,
-    get_existing_doc_by_content_hash,
-    get_existing_doc_by_file_basename,
-    has_known_document_source,
-    input_dir_path,
-    normalize_document_file_path,
-    doc_status_metadata_has_attempt_fields,
-    doc_status_reset_metadata,
-    read_source_file_basename,
-    resolve_doc_file_path,
-    resolve_doc_status_parse_engine,
-    strip_lightrag_doc_prefix,
+    # 通过管道命名空间重新导出（解析器层通过 lightrag.pipeline.<name> 解析这些）
+    archive_docx_source_after_full_docs_sync,  # noqa: F401  # 归档 docx 源文件
+    parsed_artifact_dir_for,  # noqa: F401  # 获取解析产物目录
+    archive_source_after_full_docs_sync,  # 同步后归档源文件
+    build_chunks_dict_from_chunking_result,  # 从分块结果构建文本块字典
+    chunk_fields_from_status_doc,  # 从状态文档获取文本块字段
+    compute_text_content_hash,  # 计算文本内容哈希
+    doc_status_field,  # 文档状态字段
+    doc_status_parse_failure_fields,  # 解析失败字段
+    doc_status_transition_metadata,  # 状态转换元数据
+    get_duplicate_doc_by_content_hash,  # 按内容哈希查找重复文档
+    get_existing_doc_by_content_hash,  # 按内容哈希查找现有文档
+    get_existing_doc_by_file_basename,  # 按文件名查找现有文档
+    has_known_document_source,  # 检查是否有已知文档来源
+    input_dir_path,  # 输入目录路径
+    normalize_document_file_path,  # 规范化文档文件路径
+    doc_status_metadata_has_attempt_fields,  # 检查元数据是否有尝试字段
+    doc_status_reset_metadata,  # 重置文档状态元数据
+    read_source_file_basename,  # 读取源文件基本名
+    resolve_doc_file_path,  # 解析文档文件路径
+    resolve_doc_status_parse_engine,  # 解析文档状态解析引擎
+    strip_lightrag_doc_prefix,  # 去除 LightRAG 文档前缀
 )
 
 
-# Document statuses the pipeline considers "in-flight or pending" — used by
-# both the initial snapshot and every refetch after a request_pending
-# continuation.  Module-level so we don't reconstruct the list on every
-# pipeline entry.
+# ==================== 模块级常量和辅助函数 ====================
+
+# 管道认为“进行中或待处理”的文档状态
+# 用于初始快照和每次 request_pending 继续后的重新获取
 _INFLIGHT_DOC_STATUSES = (
-    DocStatus.PROCESSING,
-    DocStatus.FAILED,
-    DocStatus.PENDING,
-    DocStatus.PARSING,
-    DocStatus.ANALYZING,
+    DocStatus.PROCESSING,  # 处理中
+    DocStatus.FAILED,      # 失败（可重试）
+    DocStatus.PENDING,     # 待处理
+    DocStatus.PARSING,     # 解析中
+    DocStatus.ANALYZING,   # 分析中（多模态）
 )
 
 
@@ -120,48 +149,62 @@ def _call_source_file_resolver(
     source_file: str | None = None,
     parser_engine: str | None = None,
 ) -> str:
-    """Call parser source resolver while tolerating legacy test doubles."""
-    resolver = owner._resolve_source_file_for_parser
-    params = inspect.signature(resolver).parameters
+    """调用解析器源文件解析器（兼容旧版测试替身）
+
+    【为什么需要兼容？】
+    旧版测试替身可能不支持新的参数（source_file、parser_engine），
+    本函数通过检查函数签名来决定是否传递这些参数。
+
+    参数:
+        owner: 拥有解析器的对象（通常是 LightRAG 实例）
+        file_path: 文件路径
+        source_file: 源文件路径（可选）
+        parser_engine: 解析引擎名称（可选）
+
+    返回:
+        str: 解析后的源文件路径
+    """
+    resolver = owner._resolve_source_file_for_parser  # 获取解析器方法
+    params = inspect.signature(resolver).parameters  # 检查函数签名
+    # 检查是否支持 source_file 参数或 **kwargs
     supports_context = "source_file" in params or any(
         param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()
     )
     if supports_context:
+        # 新版：传递完整参数
         return resolver(
             file_path,
             source_file=source_file,
             parser_engine=parser_engine,
         )
+    # 旧版：只传递文件路径
     return resolver(source_file or file_path)
 
 
-# Backward-compatible source-file reader.  Implementation lives in
-# utils_pipeline so reset/normalisation helpers there can reuse it without a
-# reverse import into this module; kept as a module-level alias for the
-# existing call sites below.
+# 向后兼容的源文件读取器（实现在 utils_pipeline 中）
 _read_source_file = read_source_file_basename
 
 
-# Map ``process_options.chunking`` selector → ``extraction_meta.chunk_method``
-# string used by the pipeline observability layer and the resume path.
+# 分块方法选择器 → 方法标签的映射（用于日志和恢复路径）
 _CHUNKING_METHOD_LABELS: dict[str, str] = {
-    "F": "fixed_token",
-    "R": "recursive_character",
-    "V": "semantic_vector",
-    "P": "paragraph_semantic",
+    "F": "fixed_token",          # 固定 token 数分块
+    "R": "recursive_character",  # 递归字符分块
+    "V": "semantic_vector",      # 语义向量分块
+    "P": "paragraph_semantic",   # 段落语义分块
 }
 
 
+# 分块参数日志键别名（将长键名缩短为短形式，使日志更易读）
 _CHUNK_LOG_KEY_ALIASES: dict[str, str] = {
-    "chunk_overlap_token_size": "overlap",
-    "breakpoint_threshold_type": "break",
-    "breakpoint_threshold_amount": "amount",
-    "buffer_size": "buf",
-    "split_by_character": "split_by",
-    "split_by_character_only": "split_only",
-    "separators": "seps",
-    "sentence_split_regex": "regex",
-    "drop_references": "drop_rf",
+    "chunk_overlap_token_size": "overlap",    # 重叠 token 数
+    "breakpoint_threshold_type": "break",     # 断点阈值类型
+    "breakpoint_threshold_amount": "amount",  # 断点阈值量
+    "buffer_size": "buf",                     # 缓冲区大小
+    "split_by_character": "split_by",         # 按字符分割
+    "split_by_character_only": "split_only",  # 仅按字符分割
+    "separators": "seps",                     # 分隔符
+    "sentence_split_regex": "regex",          # 句子分割正则
+    "drop_references": "drop_rf",             # 丢弃引用
 }
 
 
@@ -169,13 +212,16 @@ def _format_chunking_params(
     chunk_size: int,
     params: dict[str, Any],
 ) -> str:
-    """Format the ``size=..., key=value, ...`` portion shared by the chunking
-    start log line and ``doc_status.metadata['chunk_opts']``.
+    """格式化分块参数（用于日志和 doc_status.metadata['chunk_opts']）
 
-    Drops keys with ``None``/empty values so the line stays scannable;
-    callers pass the strategy-specific kwargs they're about to splat
-    into the chunker so the output mirrors the actual call.  Long keys are
-    aliased to short forms via ``_CHUNK_LOG_KEY_ALIASES``.
+    【输出示例】"size=1000, overlap=100, break='sentence'"
+
+    参数:
+        chunk_size: 文本块大小（token 数）
+        params: 分块策略特定的参数
+
+    返回:
+        str: 格式化后的参数字符串
     """
     pieces = [f"size={chunk_size}"]
     for key, value in params.items():
@@ -192,41 +238,57 @@ def _format_chunking_params(
 
 @dataclass
 class _BatchRunContext:
-    """Per-batch shared state for the parse/analyze/process worker pipeline.
+    """每批次共享状态（用于解析/分析/处理工作器管道）
 
-    Bundles the cross-cutting handles (pipeline_status, locks, queues,
-    semaphore) so worker methods accept a single ``ctx`` argument instead of
-    ~8 individually plumbed parameters.  ``processed_count`` mutates inside
-    each batch and is always read/written under ``pipeline_status_lock``.
+    【为什么需要这个类？】
+    将跨切面的句柄（管道状态、锁、队列、信号量）打包在一起，
+    使工作器方法只需接受一个 ctx 参数，而不是 ~8 个单独的参数。
+
+    【dataclass 装饰器】
+    @dataclass 自动生成 __init__、__repr__ 等方法，
+    简化数据类的创建。
+
+    属性:
+        pipeline_status: 管道状态字典（进度报告）
+        pipeline_status_lock: 管道状态锁（防止并发修改）
+        semaphore: 信号量（控制并发数）
+        total_files: 总文件数
+        parse_queues: 解析队列字典（每个解析引擎一个队列）
+        parser_specs: 解析器规格快照（批次内不变）
+        q_analyze: 分析队列（多模态分析）
+        q_process: 处理队列（实体提取）
+        processed_count: 已处理计数（在锁保护下读写）
     """
 
-    pipeline_status: dict
-    pipeline_status_lock: Any
-    semaphore: asyncio.Semaphore
-    total_files: int
-    # Parse queues are dynamic: one per ParserSpec.queue_group (always at
-    # least "native"). ``parser_specs`` is the batch snapshot threaded through
-    # routing + the parse workers so a mid-batch register_parser cannot change
-    # the engine set for this run.
-    parse_queues: dict[str, asyncio.Queue]
-    parser_specs: dict
-    q_analyze: asyncio.Queue
-    q_process: asyncio.Queue
-    processed_count: int = 0
+    pipeline_status: dict              # 管道状态字典
+    pipeline_status_lock: Any          # 管道状态锁
+    semaphore: asyncio.Semaphore       # 并发控制信号量
+    total_files: int                   # 总文件数
+    # 解析队列是动态的：每个 ParserSpec.queue_group 一个（至少有 "native"）
+    parse_queues: dict[str, asyncio.Queue]  # 解析队列字典
+    parser_specs: dict                 # 解析器规格快照
+    q_analyze: asyncio.Queue           # 分析队列
+    q_process: asyncio.Queue           # 处理队列
+    processed_count: int = 0           # 已处理计数
 
 
 class _PipelineMixin:
-    """Mixin providing document ingestion pipeline methods for LightRAG.
+    """文档摄入管道混入类（为 LightRAG 提供文档处理方法）
 
-    Designed to be combined as a base of LightRAG only.  Relies on
-    LightRAG-provided attributes (``self.full_docs``, ``self.doc_status``,
-    ``self.tokenizer``, ``self.parser_*``, ``self.workspace`` ...) and on the
-    shared methods ``self._insert_done`` / ``self._process_extract_entities``
-    which remain in the main class and are resolved through MRO.
+    【混入类模式】
+    本类设计为仅作为 LightRAG 的基类。
+    它依赖 LightRAG 提供的属性（self.full_docs、self.doc_status、
+    self.tokenizer、self.parser_*、self.workspace 等）和共享方法
+    （self._insert_done / self._process_extract_entities）。
+
+    【主要方法】
+    - apipeline_enqueue_documents: 文档入队（接收新文档）
+    - apipeline_process_enqueue_documents: 文档处理（解析、分块、提取）
+    - apipeline_process_error_documents: 错误文档重试
     """
 
     # ============================================================
-    # Public document ingestion API (entry points)
+    # 公共文档摄入 API（入口点）
     # ============================================================
 
     async def apipeline_enqueue_documents(
@@ -241,95 +303,47 @@ class _PipelineMixin:
         chunk_options: dict | list[dict] | None = None,
         from_scan: bool = False,
     ) -> str:
+        """文档入队管道 - 接收新文档并加入处理队列
+
+        【这是文档处理的第一步】
+        工作流程：
+        1. 验证/生成文档 ID（如果未提供，生成 MD5 哈希 ID）
+        2. 去除重复内容
+        3. 生成文档初始状态
+        4. 过滤已处理的文档
+        5. 将文档加入状态队列
+
+        参数:
+            input: 单个文档字符串或文档字符串列表（docs_format 为 pending_parse 时可为空）
+            ids: 文档 ID 列表（如果提供，表示 SDK 直接插入路径）
+            file_paths: 文件路径列表（用于引用）
+            track_id: 跟踪 ID（用于监控处理状态）
+            docs_format: "raw"（默认）或 "pending_parse"（延迟到解析工作器）
+            parse_engine: 文件提取引擎
+            process_options: 每个文档的处理选项字符串
+            chunk_options: 每个文档的分块器参数快照
+            from_scan: 是否来自扫描任务（True 时绕过某些并发限制）
+
+        返回:
+            str: 跟踪 ID（用于监控处理状态）
+
+        异常:
+            RuntimeError: 扫描正在进行（且 from_scan=False），或破坏性作业正在进行
         """
-        Pipeline for Processing Documents
-
-        1. Validate ids if provided or generate MD5 hash IDs and remove duplicate contents
-        2. Generate document initial status
-        3. Filter out already processed documents
-        4. Enqueue document in status
-
-        Args:
-            input: Single document string or list of document strings (can be empty when docs_format is pending_parse)
-            ids: list of unique document IDs, if not provided, MD5 hash IDs will be generated (from content or file_path).
-                **Providing ``ids`` marks the SDK raw direct-insert path**
-                (:meth:`LightRAG.ainsert`) and takes precedence over
-                ``docs_format``: the documents are always enqueued as RAW
-                — sanitized verbatim content, no parse-worker deferral —
-                by design, not as an oversight. ``pending_parse`` is the
-                server upload path, which never passes ``ids``.
-            file_paths: list of file paths corresponding to each document, used for citation
-            track_id: tracking ID for monitoring processing status
-            docs_format: "raw" (default) or "pending_parse"; "pending_parse" defers
-                extraction to the parse worker (content may be empty and
-                content-dedup happens after parsing). Ignored when ``ids``
-                is provided (see ``ids`` above).
-            parse_engine: file extraction engine already used or target engine for pending_parse
-            process_options: per-document processing options string (i/t/e/!/F/R/V/P);
-                accepted as a single string broadcast to every input or as a list
-                aligned with ``input``. Stored verbatim on ``full_docs`` and
-                mirrored to ``doc_status.metadata['process_options']``.
-            chunk_options: per-document chunker parameter snapshot.
-                Accepted as ``dict`` (broadcast to every input) or
-                ``list[dict]`` (aligned with ``input``).  When ``None``,
-                each doc's snapshot is built via
-                :func:`lightrag.parser.routing.resolve_chunk_options`
-                from ``self.addon_params['chunker']``.  Persisted to
-                ``full_docs[doc_id]['chunk_options']`` and consumed by
-                :meth:`process_single_document` to drive the file
-                chunkers (F / R / V / P).  Callers that need to bake
-                F-strategy runtime args (``split_by_character`` /
-                ``split_by_character_only``) into the snapshot — e.g.
-                :meth:`LightRAG.ainsert` — should call
-                :func:`resolve_chunk_options` themselves and pass the
-                result here; this function is intentionally chunker-
-                config agnostic.  See
-                ``docs/FileProcessingConfiguration-zh.md`` for the schema.
-            from_scan: when True, the caller is the scan-owned background task
-                that already holds ``pipeline_status["scanning"]``.  Scan
-                does additional doc_status reads during its classification
-                phase (PROCESSED detection, FAILED-stub deletion, etc.)
-                so external writers are blocked via
-                ``scanning_exclusive``.  Scan's own enqueues happen in
-                its processing phase, after classification has cleared
-                ``scanning_exclusive``, but ``from_scan=True`` is still
-                forwarded as a defence-in-depth bypass so an unexpected
-                scan-owned write inside the classification window is
-                allowed through.  External callers must leave this False.
-
-        Returns:
-            str: tracking ID for monitoring processing status
-
-        Raises:
-            RuntimeError: if a scan is in progress (and ``from_scan`` is
-                False), or if a destructive job (clear / delete) is in
-                flight.  Concurrent indexing (``busy=True`` from the
-                processing loop) is permitted — the running loop is
-                notified via ``request_pending`` and picks up the
-                newly-enqueued doc after its current batch finishes.
-        """
-        # Concurrency contract: enqueue may proceed concurrently with the
-        # processing loop because (a) full_docs is upserted before
-        # doc_status, so a consistency check never sees a ghost row, and
-        # (b) the running loop re-queries doc_status by status after each
-        # batch and sets ``request_pending`` whenever new work arrives
-        # while busy.  Two states still block enqueue:
-        #   * ``scanning_exclusive`` — scan task is in its CLASSIFICATION
-        #     phase, reading doc_status to classify files and possibly
-        #     deleting stale stubs.  Concurrent enqueue would race
-        #     against scan's reads / mutations.  ``from_scan=True``
-        #     lifts this guard for the scan task's own enqueues.
-        #     ``scanning`` alone (the processing phase) does NOT block,
-        #     identical to the upload-during-busy case.
-        #   * ``destructive_busy`` — clear / delete is dropping storages
-        #     or removing input files; a concurrent write would be
-        #     silently clobbered.
+        # 【并发控制契约】
+        # 入队可以与处理循环并发进行，因为：
+        # (a) full_docs 在 doc_status 之前写入，一致性检查不会看到幽灵行
+        # (b) 运行中的循环在每个批次后重新查询 doc_status
+        # 但以下两种状态会阻止入队：
+        #   * scanning_exclusive — 扫描任务在分类阶段，正在读取/修改 doc_status
+        #   * destructive_busy — 清除/删除正在丢弃存储或删除输入文件
         pipeline_status = await get_namespace_data(
             "pipeline_status", workspace=self.workspace
         )
         pipeline_status_lock = get_namespace_lock(
             "pipeline_status", workspace=self.workspace
         )
+        # 在锁保护下检查并发状态
         async with pipeline_status_lock:
             if not from_scan and pipeline_status.get("scanning_exclusive"):
                 raise RuntimeError(
@@ -344,15 +358,18 @@ class _PipelineMixin:
                     "finish before retrying."
                 )
 
-        # Generate track_id if not provided
+        # 如果未提供跟踪 ID，自动生成一个（格式如 "enqueue-20250101-abc123"）
         if track_id is None or track_id.strip() == "":
             track_id = generate_track_id("enqueue")
+        # 【参数规范化】将单个值转换为列表（统一处理逻辑）
+        # 例如：input="hello" → input=["hello"]
         if isinstance(input, str):
             input = [input]
         if isinstance(ids, str):
             ids = [ids]
         if isinstance(file_paths, str):
             file_paths = [file_paths]
+        # 如果 parse_engine 是单个字符串，复制为与文档数量相同的列表
         if isinstance(parse_engine, str):
             parse_engine = [parse_engine] * len(input)
         if isinstance(process_options, str):
@@ -360,7 +377,7 @@ class _PipelineMixin:
         if isinstance(chunk_options, dict):
             chunk_options = [chunk_options] * len(input)
 
-        # If file_paths is provided, ensure it matches the number of documents
+        # 验证 file_paths 数量必须与文档数量一致
         if file_paths is not None:
             if isinstance(file_paths, str):
                 file_paths = [file_paths]
@@ -375,6 +392,7 @@ class _PipelineMixin:
         else:
             file_paths = ["unknown_source"] * len(input)
 
+        # 验证 docs_format 参数（只支持 "raw" 或 "pending_parse"）
         if docs_format not in (FULL_DOCS_FORMAT_RAW, FULL_DOCS_FORMAT_PENDING_PARSE):
             raise ValueError(
                 f"Unsupported docs_format {docs_format!r}; expected "
@@ -397,29 +415,34 @@ class _PipelineMixin:
             )
 
         def _parse_engine_at(index: int) -> str | None:
+            """获取指定索引文档的解析引擎名称
+
+            【解析引擎提示语法】
+            parse_engine 可以携带参数，如 "mineru(page_range=1-3,language=en)"
+            本函数解码、验证并重新规范化编码。
+            """
             if parse_engine is None:
                 return None
             raw = str(parse_engine[index] or "").strip()
             if not raw:
                 return None
-            # ``parse_engine`` may carry engine parameters encoded in hint
-            # syntax (``mineru(page_range=1-3,language=en)``).  Decode +
-            # validate + re-encode canonically so a direct SDK/API caller (who
-            # bypasses ``resolve_parser_directives``) gets the same rejection /
-            # coercion as the upload path; raise on a malformed directive.
+            # 延迟导入（避免循环依赖）
             from lightrag.parser.routing import (
-                decode_parse_engine,
-                encode_parse_engine,
+                decode_parse_engine,   # 解码引擎提示字符串
+                encode_parse_engine,   # 重新编码为规范格式
             )
 
+            # 解码引擎名称和参数，errs 包含验证错误列表
             engine, params, errs = decode_parse_engine(raw)
             if errs:
                 raise ValueError(f"Invalid parse_engine {raw!r}: " + "; ".join(errs))
             if not engine:
                 return None
+            # 如果有参数，重新编码为规范格式；否则直接返回引擎名
             return encode_parse_engine(engine, params) if params else engine
 
         def _process_options_at(index: int) -> str:
+            """获取指定索引文档的处理选项字符串（如 "F" 表示固定分块）"""
             if process_options is None:
                 return ""
             from lightrag.parser.routing import sanitize_process_options
@@ -427,26 +450,18 @@ class _PipelineMixin:
             return sanitize_process_options(process_options[index])
 
         def _chunk_options_at(index: int) -> dict[str, Any]:
-            """Resolve the per-doc slim chunk_options snapshot.
+            """获取指定索引文档的分块器参数快照
 
-            Projects the chunker config down to the one strategy
-            sub-dict selected by the doc's ``process_options`` (F by
-            default) — the persisted ``full_docs[doc_id]['chunk_options']``
-            carries only the params actually consumed at process time.
+            【分块器参数快照的作用】
+            在入队时冻结每个文档的分块参数，这样即使后续全局配置变更，
+            已入队的文档仍使用入队时的参数进行处理。
 
-            When the caller supplied ``chunk_options`` we slim it
-            against the per-doc options (deep-copying internally so two
-            docs broadcast from a single dict cannot share mutable
-            sub-dicts); otherwise we build a fresh snapshot from
-            ``self.addon_params['chunker']``.
+            【处理逻辑】
+            - 如果调用者提供了 chunk_options，则精简为当前策略的子字典
+            - 否则从 self.addon_params['chunker'] 构建新快照
 
-            F-strategy runtime args (``split_by_character`` /
-            ``split_by_character_only`` from :meth:`LightRAG.ainsert`)
-            are baked into the snapshot upstream — ainsert calls
-            :func:`lightrag.parser.routing.resolve_chunk_options` itself
-            and passes the result via ``chunk_options=``.  This function
-            is purely a persistence helper; chunker-config construction
-            is not its concern.
+            返回:
+                dict: 分块器参数字典（仅包含实际使用的参数）
             """
             from lightrag.parser.routing import (
                 resolve_chunk_options,
@@ -458,50 +473,64 @@ class _PipelineMixin:
                 return slim_chunk_options(chunk_options[index], doc_options)
             return resolve_chunk_options(self.addon_params, process_options=doc_options)
 
-        # 1. Validate ids and build contents (when lightrag: no content dedup, content may be empty)
+        # ===== 步骤 1：验证 ID 并构建文档内容 =====
+        # 当提供了 ids 时，表示 SDK 直接插入路径（ainsert），不做内容去重
         if ids is not None:
             if len(ids) != len(input):
                 raise ValueError("Number of IDs must match the number of documents")
             if len(ids) != len(set(ids)):
                 raise ValueError("IDs must be unique")
 
-        # Canonicalize every input filename once: the stored ``file_path``
-        # is hint-stripped and serves UI display, filename dedup, and the
-        # deterministic doc_id seed in one go.
+        # 【文件名规范化】去除提示语法，统一用于 UI 显示、文件名去重和 doc_id 生成
         file_paths_canonical = [
             normalize_document_file_path(path) for path in file_paths
         ]
-        contents: dict[str, dict[str, Any]] = {}
-        source_to_doc_id: dict[str, str] = {}
-        content_hash_to_doc_id: dict[str, str] = {}
-        duplicate_attempts: list[dict[str, Any]] = []
+        contents: dict[str, dict[str, Any]] = {}       # {文档ID: 内容数据}
+        source_to_doc_id: dict[str, str] = {}           # {文件路径: 文档ID}（批次内文件名去重）
+        content_hash_to_doc_id: dict[str, str] = {}     # {内容哈希: 文档ID}（批次内内容去重）
+        duplicate_attempts: list[dict[str, Any]] = []   # 重复文档记录列表
 
         def _add_content(
             index: int,
             content: str,
             doc_format: str,
         ) -> None:
+            """将单个文档添加到 contents 字典（包含去重检查）
+
+            【doc_id 生成策略】
+            1. 如果提供了 ids → 直接使用
+            2. 如果有已知文件来源 → 用文件路径生成 MD5 哈希
+            3. 如果是 raw 格式 → 用内容生成 MD5 哈希
+            4. 其他情况 → 用文件路径+跟踪ID+索引生成
+
+            【批次内去重】
+            - 文件名去重：同一批次中不允许相同文件名
+            - 内容哈希去重：同一批次中不允许相同内容
+            """
             file_path_canonical = file_paths_canonical[index]
 
             body_length = len(content)
 
-            # Compute content hash: skip for pending_parse (content extracted later).
+            # 计算内容哈希（用于去重）：pending_parse 格式跳过（内容稍后提取）
             content_hash: str | None = None
             if doc_format == FULL_DOCS_FORMAT_RAW:
                 content_hash = compute_text_content_hash(content or "")
 
+            # 检查是否有已知的文件来源（非 "unknown_source"）
             known_source = has_known_document_source(file_path_canonical)
+            # 【doc_id 生成策略】按优先级选择生成方式
             if ids is not None:
-                doc_id = ids[index]
+                doc_id = ids[index]  # 策略 1：直接使用提供的 ID
             elif known_source:
-                doc_id = compute_mdhash_id(file_path_canonical, prefix="doc-")
+                doc_id = compute_mdhash_id(file_path_canonical, prefix="doc-")  # 策略 2：用文件路径
             elif doc_format == FULL_DOCS_FORMAT_RAW:
-                doc_id = compute_mdhash_id(content or "", prefix="doc-")
+                doc_id = compute_mdhash_id(content or "", prefix="doc-")  # 策略 3：用内容
             else:
                 doc_id = compute_mdhash_id(
                     f"{file_path_canonical}-{track_id}-{index}", prefix="doc-"
-                )
+                )  # 策略 4：组合生成
 
+            # 【批次内文件名去重】同一批次中不允许相同文件名
             if known_source and file_path_canonical in source_to_doc_id:
                 duplicate_attempts.append(
                     {
@@ -516,6 +545,7 @@ class _PipelineMixin:
                 )
                 return
 
+            # 【批次内内容哈希去重】不同文件名但相同内容也视为重复
             if content_hash and content_hash in content_hash_to_doc_id:
                 duplicate_attempts.append(
                     {
@@ -530,15 +560,17 @@ class _PipelineMixin:
                 )
                 return
 
+            # 记录已见过的文件名和内容哈希（用于后续去重检查）
             if known_source:
                 source_to_doc_id[file_path_canonical] = doc_id
             if content_hash:
                 content_hash_to_doc_id[content_hash] = doc_id
 
+            # 构建文档内容数据字典
             content_data: dict[str, Any] = {
-                "content": content,
-                "file_path": file_path_canonical,
-                "parse_format": doc_format,
+                "content": content,              # 文档文本内容
+                "file_path": file_path_canonical, # 规范化文件路径
+                "parse_format": doc_format,       # 解析格式（raw/pending_parse）
             }
             if content_hash:
                 content_data["content_hash"] = content_hash
@@ -551,26 +583,23 @@ class _PipelineMixin:
             options_str = _process_options_at(index)
             if options_str:
                 content_data["process_options"] = options_str
-            # Always snapshot chunk_options at enqueue time — independent
-            # of whether process_options selected a specific strategy —
-            # so the per-doc parameters are frozen even when ``F``
-            # (default) is used.
+            # 在入队时始终快照 chunk_options（冻结参数，不受后续配置变更影响）
             content_data["chunk_options"] = _chunk_options_at(index)
-            contents[doc_id] = content_data
+            contents[doc_id] = content_data  # 存入 contents 字典
 
-        # ``ids`` outranks ``docs_format`` by design: explicit ids mark the
-        # SDK raw direct-insert path (ainsert), which always enqueues the
-        # sanitized body as RAW. pending_parse (server upload) never passes
-        # ids, so the two never legitimately combine.
+        # 【文档格式分发】根据 ids 和 docs_format 决定处理方式
+        # ids 优先级高于 docs_format：显式 ids 表示 SDK 直接插入路径
         if ids is not None:
+            # SDK 直接插入：清理文本后以 RAW 格式入队
             for i, doc in enumerate(input):
-                cleaned_content = sanitize_text_for_encoding(doc)
+                cleaned_content = sanitize_text_for_encoding(doc)  # 清理编码不安全的字符
                 _add_content(
                     i,
                     cleaned_content,
                     FULL_DOCS_FORMAT_RAW,
                 )
         elif docs_format == FULL_DOCS_FORMAT_PENDING_PARSE:
+            # 服务器上传：延迟解析，内容可能为空
             for i, doc in enumerate(input):
                 _add_content(
                     i,
@@ -582,8 +611,9 @@ class _PipelineMixin:
                 cleaned_content = sanitize_text_for_encoding(doc)
                 _add_content(i, cleaned_content, FULL_DOCS_FORMAT_RAW)
 
-        # 2. Generate document initial status (without content)
+        # ===== 步骤 2：生成文档初始状态（不包含内容） =====
         def _initial_doc_status(content_data: dict[str, Any]) -> dict[str, Any]:
+            """构建文档的初始状态记录（写入 doc_status 存储）"""
             body_text = content_data.get("content", "")
             base: dict[str, Any] = {
                 "status": DocStatus.PENDING,
@@ -598,9 +628,8 @@ class _PipelineMixin:
                 base["content_hash"] = content_data["content_hash"]
             metadata: dict[str, Any] = {}
             options_str = content_data.get("process_options") or ""
+            # 将 process_options 镜像到 metadata（方便管理 UI 直接显示，无需查询 full_docs）
             if options_str:
-                # Mirror process_options into doc_status.metadata so admin UIs
-                # can surface the per-document strategy without a full_docs lookup.
                 metadata["process_options"] = options_str
             source_file = _read_source_file(content_data)
             if source_file:
@@ -609,48 +638,32 @@ class _PipelineMixin:
                 base["metadata"] = metadata
             return base
 
+        # 为所有文档生成初始状态记录
         new_docs: dict[str, Any] = {
             id_: _initial_doc_status(content_data)
             for id_, content_data in contents.items()
         }
 
-        # Serialise the dedup-read-then-upsert critical section across
-        # concurrent enqueue calls within the same workspace.  Without
-        # this, two enqueues for the same content (e.g. /upload during
-        # scan's processing phase, or two uploads via /text + /upload)
-        # can both read doc_status before either upserts, both miss the
-        # content_hash dedup, and both end up writing PENDING rows for
-        # the same content — bypassing the dedup that's supposed to
-        # land one of them as ``duplicate_kind=content_hash`` FAILED.
-        #
-        # The lock is workspace-scoped and only spans steps 3-4 below
-        # (filter_keys → upserts).  It does NOT block concurrent
-        # processing (``apipeline_process_enqueue_documents`` reads
-        # doc_status independently) or scan classification
-        # (``scanning_exclusive`` already gates concurrent enqueue).
-        # Lock order: enqueue_serialize → pipeline_status_lock (the
-        # request_pending nudge inside is fine; no caller holds
-        # pipeline_status_lock first then needs enqueue_serialize).
+        # 【入队序列化锁】防止并发入队导致去重失效
+        # 场景：两个并发入队请求包含相同内容，如果都先读取 doc_status 再写入，
+        # 两者都会通过去重检查，导致相同内容被写入两次。
+        # 此锁确保“读取-去重-写入”是原子操作。
+        # 锁顺序：enqueue_serialize → pipeline_status_lock
         enqueue_serialize_lock = get_namespace_lock(
             "enqueue_serialize", workspace=self.workspace
         )
 
         async with enqueue_serialize_lock:
-            # 3. Filter out already processed documents
-            # Get docs ids
+            # ===== 步骤 3：过滤已处理的文档（全局去重） =====
             all_new_doc_ids = set(new_docs.keys())
-            # Exclude IDs of documents that are already enqueued.  The previous
-            # ``reprocess_existing_non_processed`` flag has been removed: any
-            # same-name record (regardless of status) is treated as a duplicate
-            # here.  Recovering half-processed documents is now the job of the
-            # pipeline's resume logic, which runs in apipeline_process_enqueue_documents
-            # rather than this enqueue path.
+            # 排除已存在于 doc_status 中的文档 ID（无论状态如何，同名即视为重复）
+            # 恢复半处理文档是管道恢复逻辑的职责，不在入队路径处理
             unique_new_doc_ids = await self.doc_status.filter_keys(all_new_doc_ids)
 
             for doc_id in list(unique_new_doc_ids):
                 content_data = contents[doc_id]
 
-                # 3a. Filename-based dedup: same basename always treated as duplicate.
+                # 3a. 文件名去重：相同文件名始终视为重复
                 match = await get_existing_doc_by_file_basename(
                     self.doc_status, content_data["file_path"]
                 )
@@ -676,7 +689,7 @@ class _PipelineMixin:
                     )
                     continue
 
-                # 3b. Content-hash dedup: different filename but same body still dupes.
+                # 3b. 内容哈希去重：不同文件名但相同内容也视为重复
                 content_hash = content_data.get("content_hash")
                 if not content_hash:
                     continue
@@ -704,7 +717,7 @@ class _PipelineMixin:
                         }
                     )
 
-            # Handle duplicate documents - create trackable records with current track_id
+            # 处理重复文档 - 创建可跟踪的记录（使用当前 track_id）
             ignored_ids = list(all_new_doc_ids - unique_new_doc_ids)
             for doc_id in ignored_ids:
                 if any(
@@ -734,6 +747,7 @@ class _PipelineMixin:
                     }
                 )
 
+            # 如果有重复文档，创建 FAILED 状态的记录（方便用户查看重复原因）
             if duplicate_attempts:
                 duplicate_docs: dict[str, Any] = {}
                 for index, attempt in enumerate(duplicate_attempts):
@@ -745,10 +759,11 @@ class _PipelineMixin:
                         f"{doc_id} ({file_path})"
                     )
 
-                    # Create a new record with unique ID for this duplicate attempt
+                    # 为重复记录生成唯一 ID（前缀 "dup-"）
                     dup_record_id = compute_mdhash_id(
                         f"{doc_id}-{track_id}-{index}-{file_path}", prefix="dup-"
                     )
+                    # 根据重复类型设置不同的错误消息
                     if duplicate_kind == "content_hash":
                         error_prefix = (
                             "Identical content already exists under another filename."
@@ -781,35 +796,39 @@ class _PipelineMixin:
                         },
                     }
 
-                # Store duplicate records in doc_status
+                # 将重复记录存储到 doc_status
                 if duplicate_docs:
                     await self.doc_status.upsert(duplicate_docs)
                     logger.info(
                         f"Created {len(duplicate_docs)} duplicate document records with track_id: {track_id}"
                     )
 
-            # Filter new_docs to only include documents with unique IDs
+            # 过滤 new_docs，只保留唯一 ID 的文档
             new_docs = {
                 doc_id: new_docs[doc_id]
                 for doc_id in unique_new_doc_ids
                 if doc_id in new_docs
             }
 
+            # 如果没有新文档，直接返回
             if not new_docs:
                 logger.warning("No new unique documents were found.")
                 return
 
-            # 4. Store document content in full_docs and status in doc_status
+            # ===== 步骤 4：存储文档内容和状态 =====
+            # 先写入 full_docs（文档内容），再写入 doc_status（状态）
+            # 【写入顺序很重要】full_docs 先于 doc_status，确保一致性检查不会看到幽灵行
             full_docs_data = {
                 doc_id: {
-                    "content": contents[doc_id].get("content", ""),
-                    "file_path": contents[doc_id]["file_path"],
+                    "content": contents[doc_id].get("content", ""),  # 文档文本内容
+                    "file_path": contents[doc_id]["file_path"],      # 文件路径
                     "parse_format": contents[doc_id].get(
                         "parse_format", FULL_DOCS_FORMAT_RAW
-                    ),
+                    ),  # 解析格式
                 }
                 for doc_id in new_docs.keys()
             }
+            # 添加可选字段（内容哈希、解析引擎、处理选项、分块参数）
             for doc_id in new_docs.keys():
                 if contents[doc_id].get("content_hash"):
                     full_docs_data[doc_id]["content_hash"] = contents[doc_id][
@@ -823,68 +842,61 @@ class _PipelineMixin:
                     full_docs_data[doc_id]["process_options"] = contents[doc_id][
                         "process_options"
                     ]
-                # ``chunk_options`` is always populated by ``_add_content``
-                # at enqueue time so it's persisted unconditionally.
+                # chunk_options 在入队时始终被填充，无条件持久化
                 if contents[doc_id].get("chunk_options") is not None:
                     full_docs_data[doc_id]["chunk_options"] = contents[doc_id][
                         "chunk_options"
                     ]
+            # 写入 full_docs 存储
             await self.full_docs.upsert(full_docs_data)
-            # Persist data to disk immediately
+            # 立即持久化到磁盘（防止崩溃丢失数据）
             await self.full_docs.index_done_callback()
 
-            # Store document status (without content)
+            # 写入 doc_status 存储（不包含内容，只包含状态信息）
             await self.doc_status.upsert(new_docs)
             logger.debug(f"Stored {len(new_docs)} new unique documents")
 
-        # Notify any in-flight processing loop that new work has arrived.
-        # The loop checks ``request_pending`` after each batch and will
-        # re-query doc_status to pick up these PENDING rows.  Without
-        # this nudge a caller that does not subsequently call
-        # ``apipeline_process_enqueue_documents`` (or whose call races
-        # with the loop's just-finished batch) could leave the new docs
-        # stranded until the next unrelated trigger.
+        # 【通知处理循环】如果有正在运行的处理循环，设置 request_pending 标志
+        # 处理循环在每个批次后检查此标志，发现为 True 时重新查询 doc_status
+        # 获取新入队的 PENDING 文档。没有此通知，新文档可能被遗漏。
         async with pipeline_status_lock:
             if pipeline_status.get("busy"):
                 pipeline_status["request_pending"] = True
 
-        return track_id
+        return track_id  # 返回跟踪 ID（用于监控处理状态）
 
     async def apipeline_enqueue_error_documents(
         self,
         error_files: list[dict[str, Any]],
         track_id: str | None = None,
     ) -> None:
+        """记录文件提取错误到 doc_status 存储
+
+        【作用】
+        当文件在提取过程中失败时，创建错误文档记录，
+        包含失败信息以便调试和监控。
+
+        参数:
+            error_files: 错误信息字典列表，每个字典包含：
+                - file_path: 原始文件名/路径
+                - error_description: 简短错误描述
+                - original_error: 完整错误消息
+                - file_size: 文件大小（字节）
+            track_id: 跟踪 ID（用于分组相关操作）
         """
-        Record file extraction errors in doc_status storage.
-
-        This function creates error document entries in the doc_status storage for files
-        that failed during the extraction process. Each error entry contains information
-        about the failure to help with debugging and monitoring.
-
-        Args:
-            error_files: List of dictionaries containing error information for each failed file.
-                Each dictionary should contain:
-                - file_path: Original file name/path
-                - error_description: Brief error description (for content_summary)
-                - original_error: Full error message (for error_msg)
-                - file_size: File size in bytes (for content_length, 0 if unknown)
-            track_id: Optional tracking ID for grouping related operations
-
-        Returns:
-            None
-        """
+        # 如果没有错误文件，直接返回
         if not error_files:
             logger.debug("No error files to record")
             return
 
-        # Generate track_id if not provided
+        # 如果未提供跟踪 ID，自动生成一个
         if track_id is None or track_id.strip() == "":
             track_id = generate_track_id("error")
 
-        error_docs: dict[str, Any] = {}
-        current_time = datetime.now(timezone.utc).isoformat()
+        error_docs: dict[str, Any] = {}  # 错误文档记录字典
+        current_time = datetime.now(timezone.utc).isoformat()  # 当前 UTC 时间
 
+        # 遍历每个错误文件，创建错误记录
         for error_file in error_files:
             file_path = normalize_document_file_path(
                 error_file.get("file_path", "unknown_file")
@@ -895,27 +907,28 @@ class _PipelineMixin:
             original_error = error_file.get("original_error", "Unknown error")
             file_size = error_file.get("file_size", 0)
 
-            # Generate unique doc_id with "error-" prefix
+            # 生成唯一的 doc_id（前缀 "error-"）
             doc_id_content = f"{file_path}-{error_description}"
             doc_id = compute_mdhash_id(doc_id_content, prefix="error-")
 
+            # 构建错误文档记录（状态为 FAILED）
             error_docs[doc_id] = {
-                "status": DocStatus.FAILED,
-                "content_summary": error_description,
-                "content_length": file_size,
-                "error_msg": original_error,
-                "chunks_count": 0,  # No chunks for failed files
+                "status": DocStatus.FAILED,       # 失败状态
+                "content_summary": error_description,  # 错误描述
+                "content_length": file_size,      # 文件大小
+                "error_msg": original_error,      # 完整错误消息
+                "chunks_count": 0,                # 失败文件没有文本块
                 "chunks_list": [],
                 "created_at": current_time,
                 "updated_at": current_time,
                 "file_path": file_path,
                 "track_id": track_id,
                 "metadata": {
-                    "error_type": "file_extraction_error",
+                    "error_type": "file_extraction_error",  # 错误类型标记
                 },
             }
 
-        # Store error documents in doc_status
+        # 将错误文档存储到 doc_status
         if error_docs:
             await self.doc_status.upsert(error_docs)
             # Log each error for debugging
@@ -925,17 +938,26 @@ class _PipelineMixin:
                 )
 
     async def apipeline_process_enqueue_documents(self) -> None:
-        """
-        Process pending documents by splitting them into chunks, processing
-        each chunk for entity and relation extraction, and updating the
-        document status.
+        """文档处理主管道 - 处理待处理文档
 
-        1. Get all pending, failed, and abnormally terminated processing documents.
-        2. Validate document data consistency and fix any issues
-        3. Split document content into chunks
-        4. Process each chunk for entity and relation extraction
-        5. Update the document status
+        【这是文档处理的核心方法】
+        工作流程：
+        1. 获取所有待处理、失败和异常终止的文档
+        2. 验证文档数据一致性并修复问题
+        3. 将文档内容分割为文本块
+        4. 对每个文本块进行实体和关系提取
+        5. 更新文档状态
+
+        【并发控制】
+        - 使用 pipeline_status["busy"] 确保同一时间只有一个处理循环
+        - 如果已有处理循环在运行，设置 request_pending 标志并返回
+        - 处理循环在每个批次后检查 request_pending，决定是否继续
+
+        【取消机制】
+        - 用户可通过设置 cancellation_requested=True 取消处理
+        - 内部错误可设置 cancellation_reason="internal_error" 强制停止
         """
+        # 获取管道状态和锁（用于并发控制）
         pipeline_status = await get_namespace_data(
             "pipeline_status", workspace=self.workspace
         )
@@ -943,62 +965,60 @@ class _PipelineMixin:
             "pipeline_status", workspace=self.workspace
         )
 
+        # 【获取处理权】在锁保护下检查是否已有处理循环在运行
         async with pipeline_status_lock:
-            # Ensure only one worker is processing documents
             if not pipeline_status.get("busy", False):
+                # 没有处理循环在运行，获取待处理文档
                 to_process_docs: dict[
                     str, DocProcessingStatus
                 ] = await self.doc_status.get_docs_by_statuses(
-                    list(_INFLIGHT_DOC_STATUSES)
+                    list(_INFLIGHT_DOC_STATUSES)  # PENDING/PROCESSING/FAILED/PARSING/ANALYZING
                 )
 
+                # 如果没有待处理文档，直接返回
                 if not to_process_docs:
                     logger.info("No documents to process")
                     return
 
+                # 初始化管道状态
                 pipeline_status.update(
                     {
-                        "busy": True,
-                        "job_name": "Default Job",
-                        "job_start": datetime.now(timezone.utc).isoformat(),
-                        "docs": 0,
-                        "batchs": 0,  # Total number of files to be processed
-                        "cur_batch": 0,  # Number of files already processed
-                        "request_pending": False,  # Clear any previous request
-                        "cancellation_requested": False,  # Initialize cancellation flag
-                        "cancellation_reason": None,  # "internal_error" or None (user)
-                        "cancellation_detail": None,  # driver + root cause for internal
-                        "latest_message": "",
+                        "busy": True,           # 标记为忙碌（阻止其他处理循环）
+                        "job_name": "Default Job",  # 作业名称
+                        "job_start": datetime.now(timezone.utc).isoformat(),  # 开始时间
+                        "docs": 0,              # 文档总数
+                        "batchs": 0,            # 批次总数
+                        "cur_batch": 0,         # 当前批次编号
+                        "request_pending": False,  # 清除之前的请求标志
+                        "cancellation_requested": False,  # 初始化取消标志
+                        "cancellation_reason": None,  # 取消原因
+                        "cancellation_detail": None,  # 取消详情
+                        "latest_message": "",   # 最新消息
                     }
                 )
-                # Cleaning history_messages without breaking it as a shared list object
+                # 清空历史消息列表（保持共享列表对象不变）
                 del pipeline_status["history_messages"][:]
             else:
-                # Another process is busy, just set request flag and return
+                # 已有处理循环在运行，设置请求标志并返回
                 pipeline_status["request_pending"] = True
                 logger.info(
                     "Another process is already processing the document queue. Request queued."
                 )
                 return
 
-        # Tracks whether the loop has already released ``busy`` under
-        # the same critical section that observed request_pending=False.
-        # This makes the exit handoff atomic: a concurrent enqueue can
-        # either set request_pending BEFORE we release (in which case
-        # the loop continues with a fresh snapshot) or AFTER (in which
-        # case it sees busy=False and starts a new loop via its own
-        # process_enqueue call).  Without this, a small window between
-        # "loop reads request_pending=False" and "finally clears busy"
-        # could strand newly-enqueued PENDING docs.
+        # 【原子退出标志】跟踪循环是否已在同一临界区内释放了 busy
+        # 这确保退出交接是原子的：并发入队可以在释放 busy 之前设置
+        # request_pending（循环继续），或在之后设置（看到 busy=False，
+        # 通过自己的 process_enqueue 调用启动新循环）。
         busy_released_in_loop = False
 
         try:
-            # Process documents until no more documents or requests
+            # 【主处理循环】持续处理文档直到没有更多文档或请求
             while True:
-                # Check for cancellation request at the start of main loop
+                # 在主循环开始时检查取消请求
                 async with pipeline_status_lock:
                     if pipeline_status.get("cancellation_requested", False):
-                        # Read the cause BEFORE resetting reason/detail below.
+                        # 在重置原因之前读取取消原因
                         is_internal = (
                             pipeline_status.get("cancellation_reason")
                             == "internal_error"
@@ -1008,15 +1028,12 @@ class _PipelineMixin:
                         pipeline_status["cancellation_requested"] = False
 
                         if is_internal:
-                            # Unrecoverable storage error: halting is intentional
-                            # (auto-retry into a broken backend will not recover).
-                            # Surface at error level with an actionable message;
-                            # affected docs stay queued (PENDING/FAILED) and are
-                            # picked up when processing is restarted after the
-                            # storage issue is resolved.
+                            # 不可恢复的存储错误：停止是有意的
+                            # 受影响的文档保持排队状态，存储问题解决后重新处理
                             log_message = self._internal_halt_message(label)
                             logger.error(log_message)
                         else:
+                            # 用户取消
                             log_message = f"Pipeline cancelled ({label})"
                             logger.info(log_message)
                         pipeline_status["latest_message"] = log_message
@@ -1024,9 +1041,10 @@ class _PipelineMixin:
                         pipeline_status["cancellation_reason"] = None
                         pipeline_status["cancellation_detail"] = None
 
-                        # Exit directly, skipping request_pending check
+                        # 直接退出，跳过 request_pending 检查
                         return
 
+                # 如果没有待处理文档，尝试释放 busy 或获取新文档
                 if not to_process_docs:
                     log_message = "All enqueued documents have been processed"
                     logger.info(log_message)
@@ -1042,7 +1060,7 @@ class _PipelineMixin:
                     )
                     continue
 
-                # Validate document data consistency and fix any issues
+                # 验证文档数据一致性并修复问题
                 to_process_docs = await self._validate_and_fix_document_consistency(
                     to_process_docs, pipeline_status, pipeline_status_lock
                 )
@@ -1064,6 +1082,7 @@ class _PipelineMixin:
                     )
                     continue
 
+                # 更新管道状态（文档数量、批次信息）
                 log_message = f"Processing {len(to_process_docs)} document(s)"
                 logger.info(log_message)
                 pipeline_status["docs"] = len(to_process_docs)
@@ -1072,72 +1091,61 @@ class _PipelineMixin:
                 pipeline_status["latest_message"] = log_message
                 pipeline_status["history_messages"].append(log_message)
 
+                # 【执行批次处理】解析 → 分析 → 提取
                 await self._run_pipeline_batch(
                     to_process_docs,
                     pipeline_status=pipeline_status,
                     pipeline_status_lock=pipeline_status_lock,
                 )
 
-                # Atomic exit handoff: if request_pending was set during
-                # this batch (e.g. a concurrent enqueue while busy=True),
-                # clear it and refetch.  Otherwise release ``busy`` under
-                # the SAME lock so a concurrent enqueue cannot squeeze a
-                # request_pending=True past us into a now-stranded state.
+                # 【原子退出交接】如果批次期间设置了 request_pending，
+                # 清除并重新获取；否则在同一锁下释放 busy
                 if await self._atomic_release_busy_or_consume_pending(
                     pipeline_status, pipeline_status_lock
                 ):
                     busy_released_in_loop = True
                     break
 
+                # 有待处理请求，继续处理新文档
                 log_message = "Processing additional documents due to pending request"
                 logger.info(log_message)
                 pipeline_status["latest_message"] = log_message
                 pipeline_status["history_messages"].append(log_message)
 
-                # Check for pending documents again
+                # 重新获取待处理文档
                 to_process_docs = await self.doc_status.get_docs_by_statuses(
                     list(_INFLIGHT_DOC_STATUSES)
                 )
 
         finally:
+            # 【清理阶段】无论正常退出还是异常，都会执行
             stopped_message = "Enqueued document processing pipeline stopped"
             logger.info(stopped_message)
-            # If the loop already released ``busy`` under the atomic exit
-            # check, don't clobber it here — a concurrent enqueue may have
-            # observed busy=False and started a new processing pass that
-            # has set busy=True for itself.  Cancellation flag and log
-            # bookkeeping are always safe to update.
+            # 如果循环已在原子退出检查中释放了 busy，不要在这里覆盖它
+            # 并发入队可能已观察到 busy=False 并启动了新的处理
             async with pipeline_status_lock:
                 if not busy_released_in_loop:
-                    pipeline_status["busy"] = False
-                # An internal-error abort normally exits via the batch's
-                # ``break`` (not the loop-top cancellation handler, which
-                # logs + clears the reason itself), so without this the only
-                # visible trace would be the generic "stopped" line. Surface
-                # the actionable halt reason here too, BEFORE clearing the
-                # reason/detail. Read it first so _cancellation_label still
-                # sees the cause.
+                    pipeline_status["busy"] = False  # 释放忙碌标志
+                # 检查是否有内部错误停止（在清除原因之前读取）
                 internal_halt = None
                 if pipeline_status.get("cancellation_reason") == "internal_error":
                     internal_halt = self._internal_halt_message(
                         self._cancellation_label(pipeline_status)
                     )
                     logger.error(internal_halt)
-                pipeline_status["cancellation_requested"] = (
-                    False  # Always reset cancellation flag
-                )
+                # 重置取消标志
+                pipeline_status["cancellation_requested"] = False
                 pipeline_status["cancellation_reason"] = None
                 pipeline_status["cancellation_detail"] = None
                 pipeline_status["history_messages"].append(stopped_message)
                 if internal_halt is not None:
                     pipeline_status["history_messages"].append(internal_halt)
-                    # Prefer the actionable halt reason as the latest message.
                     pipeline_status["latest_message"] = internal_halt
                 else:
                     pipeline_status["latest_message"] = stopped_message
 
     # ============================================================
-    # Pipeline orchestration
+    # 管道编排（批次处理和工作器管理）
     # ============================================================
 
     async def _run_pipeline_batch(
@@ -1147,21 +1155,28 @@ class _PipelineMixin:
         pipeline_status: dict,
         pipeline_status_lock,
     ) -> None:
-        """Run one batch of pending documents through the parse → analyze →
-        process queues.
+        """运行一批待处理文档通过解析 → 分析 → 处理队列
 
-        Three cascading layers of queues:
-          - Layer 1: Content Parsing  (parse_native / parse_mineru / parse_docling)
-          - Layer 2: Multimodal Analyze  (analyze_multimodal)
-          - Layer 3: Entity / Relation Extraction  (process_single_document)
+        【三层级联队列架构】
+        - 第 1 层：内容解析（parse_native / parse_mineru / parse_docling）
+        - 第 2 层：多模态分析（analyze_multimodal）
+        - 第 3 层：实体/关系提取（process_single_document）
+
+        【工作流程】
+        1. 创建解析队列（每个解析引擎一个）
+        2. 启动工作器任务（解析/分析/处理）
+        3. 将文档放入对应的解析队列
+        4. 等待所有队列处理完成
+        5. 取消工作器并清理
         """
-        total_files = len(to_process_docs)
+        total_files = len(to_process_docs)  # 总文件数
+        # 设置作业名称（用于 UI 显示）
         pipeline_status["job_name"] = self._format_job_name(
             to_process_docs, total_files
         )
 
-        # Lock one registry snapshot for the whole batch; build one parse
-        # queue per distinct queue_group (always includes "native").
+        # 锁定解析器注册表快照（整个批次内不变）
+        # 为每个不同的 queue_group 创建一个解析队列（至少包含 "native"）
         parser_specs = parser_specs_snapshot()
         queue_groups = {spec.queue_group for spec in parser_specs.values()}
         parse_queues = {
@@ -1169,28 +1184,28 @@ class _PipelineMixin:
             for group in queue_groups
         }
 
+        # 创建批次运行上下文（打包所有共享状态）
         ctx = _BatchRunContext(
             pipeline_status=pipeline_status,
             pipeline_status_lock=pipeline_status_lock,
-            semaphore=asyncio.Semaphore(self.max_parallel_insert),
+            semaphore=asyncio.Semaphore(self.max_parallel_insert),  # 并发控制信号量
             total_files=total_files,
             parse_queues=parse_queues,
             parser_specs=parser_specs,
-            q_analyze=asyncio.Queue(maxsize=self.queue_size_analyze),
-            q_process=asyncio.Queue(maxsize=self.queue_size_insert),
+            q_analyze=asyncio.Queue(maxsize=self.queue_size_analyze),  # 分析队列
+            q_process=asyncio.Queue(maxsize=self.queue_size_insert),   # 处理队列
         )
 
         def _group_concurrency(group: str) -> int:
-            # Built-in groups keep their existing LightRAG fields (env +
-            # programmatic overrides preserved). Third-party groups use the
-            # owner spec's ``concurrency`` (the registrant baked in any env
-            # override at registration); an unowned group shares native's.
+            """获取指定队列组的并发工作器数量
+
+            【内置组】使用 LightRAG 实例字段（如 max_parallel_parse_native）
+            【第三方组】使用注册时指定的 concurrency 值
+            【无主组】共享 native 的并发数
+            """
             field_name = f"max_parallel_parse_{group}"
             if hasattr(self, field_name):
-                # A spec declaring ``concurrency`` on a built-in group is a
-                # plugin-author misconfig: the pool is sized by the instance
-                # field, so surface the ignored value instead of silently
-                # dropping it.
+                # 内置组：检查是否有插件错误地声明了 concurrency
                 ignored = [
                     s.engine_name
                     for s in parser_specs.values()
@@ -1206,6 +1221,7 @@ class _PipelineMixin:
                         ignored,
                     )
                 return getattr(self, field_name)
+            # 第三方组：查找声明了 concurrency 的所有者
             owners = [
                 s
                 for s in parser_specs.values()
@@ -1218,50 +1234,43 @@ class _PipelineMixin:
                 )
             if owners:
                 return owners[0].concurrency
-            return self.max_parallel_parse_native
+            return self.max_parallel_parse_native  # 默认使用 native 的并发数
 
-        # Resolve every group's worker count BEFORE spawning any task:
-        # _group_concurrency can still raise (a queue_group with multiple
-        # concurrency owners). Raising here — while zero workers exist — avoids
-        # orphaning already-spawned workers outside the try/finally below (they
-        # would block forever on an empty queue, never cancelled).
+        # 【重要】在启动任何任务之前解析所有组的工作器数量
+        # _group_concurrency 可能抛出异常（多个 concurrency 所有者）
+        # 在这里抛出可以避免孤立已启动的工作器
         group_worker_counts = {
             group: max(1, _group_concurrency(group)) for group in parse_queues
         }
 
+        # ===== 启动工作器任务 =====
         workers: list[asyncio.Task] = []
+        # 第 1 层：解析工作器（每个队列组多个）
         for group, queue in parse_queues.items():
             for _ in range(group_worker_counts[group]):
                 workers.append(
                     asyncio.create_task(self._parse_worker(group, queue, ctx))
                 )
+        # 第 2 层：分析工作器（多模态分析）
         for _ in range(max(1, self.max_parallel_analyze)):
             workers.append(asyncio.create_task(self._analyze_worker(ctx)))
+        # 第 3 层：处理工作器（实体/关系提取）
         for _ in range(max(1, self.max_parallel_insert)):
             workers.append(asyncio.create_task(self._process_worker(ctx)))
 
-        # The workers above are live asyncio tasks; their cancellation MUST be
-        # guaranteed even if enqueuing or a queue join raises (e.g. an orchestrator-
-        # level storage call fails during a backend outage). Without this try/finally
-        # an escape here would orphan the workers — they keep draining the queues and
-        # appending to history_messages while the caller's finally has already cleared
-        # ``busy`` — leaving busy=False while processing visibly continues.
+        # 【工作器取消保证】即使入队或队列 join 抛出异常，也必须取消工作器
+        # 否则工作器会继续运行，而调用者的 finally 已清除了 busy
         try:
-            # Add pending files to the correct parsing queue
+            # 将待处理文件放入正确的解析队列
             for current_file_number, (doc_id, status_doc) in enumerate(
                 to_process_docs.items(), start=1
             ):
                 file_path = getattr(status_doc, "file_path", "unknown_source")
-                # Per-document isolation: the engine-routing get_by_id is the only
-                # orchestrator-level storage read in this loop. A transient/corrupt
-                # single-doc failure must FAIL just that document and continue with
-                # the rest of the batch — not escape and abort the whole batch.
-                # During a full outage _finalize_doc_failure's own doc_status write
-                # also raises; that escape is caught by the finally below (workers
-                # are cleanly cancelled) and the batch aborts as a whole.
+                # 【单文档隔离】单个文档的失败不应影响整个批次
                 try:
                     content_data = await self.full_docs.get_by_id(doc_id) or {}
                 except Exception as e:
+                    # 单个文档读取失败：标记该文档为 FAILED，继续处理其他文档
                     await self._finalize_doc_failure(
                         doc_id=doc_id,
                         status_doc=status_doc,
@@ -1277,10 +1286,8 @@ class _PipelineMixin:
                         pipeline_status_lock=pipeline_status_lock,
                     )
                     continue
-                # Select the concurrency pool by the engine's queue_group
-                # (snapshot). The worker re-resolves the actual parser per-doc;
-                # this only picks which queue/pool the doc waits in. Unknown
-                # group -> native pool (defensive; never KeyError).
+                # 根据引擎的 queue_group 选择并发池
+                # 工作器会重新解析实际的解析器；这里只决定文档进入哪个队列
                 key = resolve_stored_document_parser_engine(
                     file_path=file_path,
                     content_data=content_data,
@@ -1288,22 +1295,20 @@ class _PipelineMixin:
                 spec = parser_specs.get(key)
                 group = spec.queue_group if spec is not None else "native"
                 queue = ctx.parse_queues.get(group, ctx.parse_queues["native"])
-                await queue.put((doc_id, status_doc))
+                await queue.put((doc_id, status_doc))  # 放入解析队列
 
-            await asyncio.gather(*(q.join() for q in ctx.parse_queues.values()))
-            await ctx.q_analyze.join()
-            await ctx.q_process.join()
+            # 等待所有队列处理完成
+            await asyncio.gather(*(q.join() for q in ctx.parse_queues.values()))  # 解析队列
+            await ctx.q_analyze.join()  # 分析队列
+            await ctx.q_process.join()  # 处理队列
         finally:
+            # 取消所有工作器并等待完成
             for w in workers:
                 w.cancel()
             await asyncio.gather(*workers, return_exceptions=True)
 
-        # If the batch aborted on an internal storage error, the shared
-        # cross-file flush buffers may still hold records from the documents
-        # that were marked FAILED. Discard them now (workers are stopped, so
-        # this does not race a flush) so they are neither re-flushed nor
-        # carried into the next batch — every affected document is reprocessed
-        # on retry. See _discard_pending_index_ops / drop_pending_index_ops.
+        # 如果批次因内部存储错误中止，共享刷新缓冲区可能仍持有已标记为 FAILED 的文档记录
+        # 丢弃它们，避免重新刷新或携带到下一个批次
         async with pipeline_status_lock:
             internal_abort = (
                 pipeline_status.get("cancellation_requested", False)
@@ -1318,26 +1323,41 @@ class _PipelineMixin:
         pipeline_status: dict,
         pipeline_status_lock: asyncio.Lock,
     ) -> dict[str, DocProcessingStatus]:
-        """Validate and fix document data consistency by deleting inconsistent entries, but preserve failed documents"""
-        inconsistent_docs = []
-        failed_docs_to_preserve = []
-        successful_deletions = 0
+        """验证并修复文档数据一致性
 
-        # Check each document's data consistency
+        【作用】
+        检查每个文档在 full_docs 中是否有对应的内容：
+        - 如果内容不存在且文档状态为 FAILED → 保留（供人工审查）
+        - 如果内容不存在且文档状态非 FAILED → 删除不一致的条目
+        - 将中断的文档（PROCESSING/PARSING/ANALYZING/FAILED）重置为 PENDING
+
+        参数:
+            to_process_docs: 待处理文档字典
+            pipeline_status: 管道状态字典
+            pipeline_status_lock: 管道状态锁
+
+        返回:
+            dict: 清理后的待处理文档字典
+        """
+        inconsistent_docs = []       # 不一致的文档列表（将被删除）
+        failed_docs_to_preserve = [] # 需要保留的失败文档
+        successful_deletions = 0     # 成功删除计数
+
+        # 检查每个文档的数据一致性
         for doc_id, status_doc in to_process_docs.items():
-            # Check if corresponding content exists in full_docs
+            # 检查 full_docs 中是否存在对应内容
             content_data = await self.full_docs.get_by_id(doc_id)
             if not content_data:
-                # Check if this is a failed document that should be preserved
+                # 内容不存在：检查是否为需要保留的失败文档
                 if (
                     hasattr(status_doc, "status")
                     and status_doc.status == DocStatus.FAILED
                 ):
-                    failed_docs_to_preserve.append(doc_id)
+                    failed_docs_to_preserve.append(doc_id)  # 保留失败文档
                 else:
-                    inconsistent_docs.append(doc_id)
+                    inconsistent_docs.append(doc_id)  # 标记为不一致
 
-        # Log information about failed documents that will be preserved
+        # 记录需要保留的失败文档
         if failed_docs_to_preserve:
             async with pipeline_status_lock:
                 preserve_message = f"Preserving {len(failed_docs_to_preserve)} failed document entries for manual review"
@@ -1345,11 +1365,11 @@ class _PipelineMixin:
                 pipeline_status["latest_message"] = preserve_message
                 pipeline_status["history_messages"].append(preserve_message)
 
-            # Remove failed documents from processing list but keep them in doc_status
+            # 从处理列表中移除失败文档（但保留在 doc_status 中）
             for doc_id in failed_docs_to_preserve:
                 to_process_docs.pop(doc_id, None)
 
-        # Delete inconsistent document entries(excluding failed documents)
+        # 删除不一致的文档条目（不包括失败文档）
         if inconsistent_docs:
             async with pipeline_status_lock:
                 summary_message = (
@@ -1365,11 +1385,11 @@ class _PipelineMixin:
                     status_doc = to_process_docs[doc_id]
                     file_path = resolve_doc_file_path(status_doc=status_doc)
 
-                    # Delete doc_status entry
+                    # 删除 doc_status 条目
                     await self.doc_status.delete([doc_id])
                     successful_deletions += 1
 
-                    # Log successful deletion
+                    # 记录成功删除
                     async with pipeline_status_lock:
                         log_message = (
                             f"Deleted inconsistent entry: {doc_id} ({file_path})"
@@ -1378,11 +1398,11 @@ class _PipelineMixin:
                         pipeline_status["latest_message"] = log_message
                         pipeline_status["history_messages"].append(log_message)
 
-                    # Remove from processing list
+                    # 从处理列表中移除
                     to_process_docs.pop(doc_id, None)
 
                 except Exception as e:
-                    # Log deletion failure
+                    # 记录删除失败
                     async with pipeline_status_lock:
                         error_message = f"Failed to delete entry: {doc_id} - {str(e)}"
                         logger.error(error_message)
@@ -1396,39 +1416,28 @@ class _PipelineMixin:
         #     pipeline_status["latest_message"] = final_message
         #     pipeline_status["history_messages"].append(final_message)
 
-        # Bring every to-be-processed document into a clean PENDING state.
-        # Two cases are handled here so stale per-attempt metadata never
-        # survives into the PENDING wait window (where the WebUI would render
-        # last attempt's parse/analyze timings):
-        #   * interrupted docs (PROCESSING/PARSING/ANALYZING/FAILED) are reset
-        #     to PENDING, clearing error_msg and resetting metadata to the
-        #     enqueue-time directives only;
-        #   * docs that are ALREADY PENDING but still carry per-attempt fields
-        #     (e.g. reset by an older build that preserved them) are normalised
-        #     in place to directives-only.
-        # In BOTH cases the cleaned metadata is mirrored back onto the in-memory
-        # ``status_doc`` so the downstream parse worker — which no longer scrubs
-        # stale keys itself — carries the clean dict forward through
-        # ``doc_status_transition_metadata`` at every later transition.
-        docs_to_reset = {}
-        reset_count = 0
-        normalized_count = 0
+        # 【文档状态重置】将所有待处理文档带入干净的 PENDING 状态
+        # 处理两种情况：
+        # 1. 中断的文档（PROCESSING/PARSING/ANALYZING/FAILED）→ 重置为 PENDING
+        # 2. 已是 PENDING 但携带过时尝试字段的文档 → 规范化元数据
+        docs_to_reset = {}    # 需要重置的文档
+        reset_count = 0       # 重置计数
+        normalized_count = 0  # 规范化计数
 
         for doc_id, status_doc in to_process_docs.items():
-            # Check if document has corresponding content in full_docs (consistency check)
+            # 检查文档在 full_docs 中是否有对应内容（一致性检查）
             content_data = await self.full_docs.get_by_id(doc_id)
-            if not content_data:  # Fails consistency check; handled above
+            if not content_data:  # 一致性检查失败；已在上面处理
                 continue
             status = getattr(status_doc, "status", None)
+            # 检查是否为中断状态
             is_interrupted = status in (
                 DocStatus.PROCESSING,
                 DocStatus.FAILED,
                 DocStatus.PARSING,
                 DocStatus.ANALYZING,
             )
-            # Only normalise an already-PENDING doc when it actually carries a
-            # stale per-attempt field — a precise trigger so unrelated/custom
-            # metadata on a clean PENDING is never rewritten or dropped.
+            # 只有当 PENDING 文档确实携带过时的尝试字段时才规范化
             needs_pending_normalize = (
                 status == DocStatus.PENDING
                 and doc_status_metadata_has_attempt_fields(status_doc)
@@ -1436,6 +1445,7 @@ class _PipelineMixin:
             if not (is_interrupted or needs_pending_normalize):
                 continue
 
+            # 保留已有的文本块信息
             preserved_chunks_list, preserved_chunks_count = (
                 chunk_fields_from_status_doc(status_doc)
             )
@@ -1443,12 +1453,11 @@ class _PipelineMixin:
                 status_doc=status_doc,
                 content_data=content_data,
             )
-            # Directives-only metadata: drop per-attempt timing/result fields,
-            # keep process_options / source_file (legacy source_file_name
-            # tolerant).
+            # 重置元数据：删除每次尝试的计时/结果字段，保留指令字段
             reset_metadata = doc_status_reset_metadata(status_doc)
+            # 构建重置后的文档状态
             docs_to_reset[doc_id] = {
-                "status": DocStatus.PENDING,
+                "status": DocStatus.PENDING,  # 重置为 PENDING
                 "content_summary": status_doc.content_summary,
                 "content_length": status_doc.content_length,
                 "chunks_count": preserved_chunks_count,
@@ -1458,11 +1467,11 @@ class _PipelineMixin:
                 "file_path": resolved_file_path,
                 "track_id": getattr(status_doc, "track_id", ""),
                 "content_hash": getattr(status_doc, "content_hash", None),
-                "error_msg": "",
+                "error_msg": "",  # 清空错误消息
                 "metadata": reset_metadata,
             }
 
-            # Mirror onto the in-memory status_doc so workers carry it forward.
+            # 同步到内存中的 status_doc（工作器会携带它继续处理）
             status_doc.status = DocStatus.PENDING
             status_doc.file_path = resolved_file_path
             status_doc.metadata = reset_metadata
@@ -1471,7 +1480,7 @@ class _PipelineMixin:
             else:
                 normalized_count += 1
 
-        # Update doc_status storage if there are documents to reset
+        # 如果有文档需要重置，更新 doc_status 存储
         if docs_to_reset:
             await self.doc_status.upsert(docs_to_reset)
 
@@ -1497,29 +1506,22 @@ class _PipelineMixin:
         pipeline_status: dict,
         pipeline_status_lock,
     ) -> bool:
-        """Atomically decide whether to release ``busy`` or consume a
-        pending request.
+        """原子地决定是释放 busy 还是消费待处理请求
 
-        Closes the loop-exit handoff race: a concurrent enqueue that
-        sets ``request_pending`` while the processing loop is on its
-        way out will be observed in the same critical section that
-        releases ``busy``, so the loop sees it and refetches instead
-        of stranding the new doc in PENDING.
+        【解决循环退出交接竞争】
+        并发入队在处理循环即将退出时设置 request_pending，
+        本方法在同一临界区内观察并处理，避免新文档被遗漏。
 
-        Returns:
-            True when ``busy`` has been cleared under the same lock
-            that observed ``request_pending=False`` — caller must
-            break out of the loop and skip clearing ``busy`` in its
-            finally block.
-
-            False when ``request_pending`` was set: the flag is
-            cleared and the caller must refetch ``doc_status`` and
-            continue the loop.
+        返回:
+            True: busy 已在同一锁下清除 → 调用者应退出循环
+            False: request_pending 已设置 → 调用者应重新获取文档并继续
         """
         async with pipeline_status_lock:
             if pipeline_status.get("request_pending", False):
+                # 有待处理请求：清除标志，返回 False（继续处理）
                 pipeline_status["request_pending"] = False
                 return False
+            # 无待处理请求：释放 busy，返回 True（退出循环）
             pipeline_status["busy"] = False
             return True
 
@@ -1528,7 +1530,11 @@ class _PipelineMixin:
         to_process_docs: dict[str, DocProcessingStatus],
         total_files: int,
     ) -> str:
-        """Build the ``job_name`` shown in pipeline_status for one batch."""
+        """构建管道状态中显示的作业名称
+
+        格式："<第一个文件路径前20字符>[N files]"
+        例如："document.pdf[5 files]"
+        """
         first_doc = next(iter(to_process_docs.values()))
         first_doc_path = first_doc.file_path
         if first_doc_path:
@@ -1540,7 +1546,7 @@ class _PipelineMixin:
         return f"{path_prefix}[{total_files} files]"
 
     # ============================================================
-    # Cascading queue workers (Layer 1 -> 2 -> 3)
+    # 级联队列工作器（第 1 层 → 第 2 层 → 第 3 层）
     # ============================================================
 
     async def _parse_worker(
@@ -1549,30 +1555,31 @@ class _PipelineMixin:
         in_q: asyncio.Queue,
         ctx: _BatchRunContext,
     ) -> None:
-        """Layer 1 worker: consume (doc_id, status_doc) and emit parsed data.
+        """第 1 层工作器：解析文档内容
 
-        Marks PARSING, runs the engine-specific parser (mineru / docling /
-        native), refreshes ``content_hash`` if the parser patched it, and
-        either short-circuits via ``_mark_duplicate_after_parse`` or hands
-        off to ``q_analyze``.  Writes FAILED on exception.
+        【工作流程】
+        1. 从队列获取 (doc_id, status_doc)
+        2. 标记为 PARSING 状态
+        3. 运行引擎特定的解析器（mineru / docling / native）
+        4. 如果解析器修补了内容，刷新 content_hash
+        5. 检查重复（_mark_duplicate_after_parse）或交给 q_analyze
+        6. 异常时写入 FAILED 状态
+
+        参数:
+            engine: 解析引擎名称（队列组标识）
+            in_q: 输入队列（解析队列）
+            ctx: 批次运行上下文
         """
         while True:
-            item = await in_q.get()
-            # Best-effort engine attribution for the FAILED metadata when the
-            # failure happens before the per-doc engine is resolved below.
+            item = await in_q.get()  # 从队列获取任务（阻塞直到有任务）
+            # 解析引擎归属（用于 FAILED 元数据）
             resolved_engine_w: str | None = None
-            # doc_status ``parse_engine`` value, computed once below and used at
-            # BOTH the success stamp and the failure engine_hint so the field
-            # never jumps across transitions. Encoded (engine+params) when the
-            # engine that runs matches the stored engine, else bare effective.
+            # doc_status 的 parse_engine 值（成功和失败时使用相同的值）
             status_engine_w: str | None = None
             try:
-                doc_id_w, status_doc_w = item
+                doc_id_w, status_doc_w = item  # 解包文档 ID 和状态文档
                 file_path_w = getattr(status_doc_w, "file_path", "unknown_source")
-                # Boundary cancellation check: skip parsing the next queued doc
-                # without invoking the engine, mark it FAILED with a friendly
-                # "User cancelled" message, and let the finally task_done()
-                # drain the queue so q.join() in _run_pipeline_batch returns.
+                # 【边界取消检查】如果用户取消了，跳过解析并标记为 FAILED
                 if await self._cancellation_requested(
                     ctx.pipeline_status, ctx.pipeline_status_lock
                 ):
@@ -1585,50 +1592,37 @@ class _PipelineMixin:
                         pipeline_status_lock=ctx.pipeline_status_lock,
                     )
                     continue
+                # 从 full_docs 获取文档内容
                 content_data_w = await self.full_docs.get_by_id(doc_id_w)
                 if not content_data_w:
                     raise Exception(
                         f"Document content not found in full_docs for doc_id: {doc_id_w}"
                     )
+                # 规范化 source_file 字段（兼容旧版 source_file_name）
                 if isinstance(status_doc_w.metadata, dict):
                     source_file_w = _read_source_file(status_doc_w.metadata)
                     if source_file_w:
-                        # Normalize the legacy ``source_file_name`` onto the new
-                        # key in the in-memory status metadata so the carry-over
-                        # allowlist (which no longer lists ``source_file_name``)
-                        # preserves it through the PARSING upsert below. Without
-                        # this, a retry after a parse failure — before full_docs
-                        # is rewritten — would no longer resolve the hinted
-                        # source file. Idempotent when the new key already exists.
                         status_doc_w.metadata["source_file"] = source_file_w
                         if not _read_source_file(content_data_w):
                             content_data_w["source_file"] = source_file_w
-                # Stamp parse_start_time on the in-memory status_doc so
-                # carry-over (_DOC_STATUS_METADATA_CARRY_OVER_KEYS) writes it
-                # into doc_status here and preserves it across every
-                # subsequent state transition for stage-duration analysis.
+                # 记录解析开始时间（用于阶段时长分析）
                 if not isinstance(status_doc_w.metadata, dict):
                     status_doc_w.metadata = {}
-                # Stale per-attempt fields (parse_end_time / *_stage_skipped /
-                # analyzing_*) from a prior failed/retried attempt are already
-                # scrubbed when the document is brought to PENDING in
-                # _validate_and_fix_document_consistency (the single cleanup
-                # point), so they are not carried into this PARSING upsert.
                 status_doc_w.metadata["parse_start_time"] = int(time.time())
+                # 更新文档状态为 PARSING
                 await self._upsert_doc_status_transition(
                     doc_id=doc_id_w,
                     status=DocStatus.PARSING,
                     status_doc=status_doc_w,
                     file_path=file_path_w,
                 )
+                # 记录日志
                 async with ctx.pipeline_status_lock:
                     log_message = f"Parsing ({engine}): {doc_id_w}"
                     logger.info(log_message)
                     ctx.pipeline_status["latest_message"] = log_message
                     ctx.pipeline_status["history_messages"].append(log_message)
-                # Resolve the actual parser per-doc from the batch snapshot
-                # (snapshot-consistent: a mid-batch register_parser cannot be
-                # picked up here). ``engine`` is only the queue-group/pool id.
+                # 从批次快照解析实际的解析器（快照一致性）
                 specs = ctx.parser_specs
                 doc_format_w = content_data_w.get("parse_format", FULL_DOCS_FORMAT_RAW)
                 key = resolve_stored_document_parser_engine(
@@ -3045,6 +3039,16 @@ class _PipelineMixin:
                 await self.doc_status.upsert({doc_id: patched})
         return content_hash
 
+    # 异步函数：在文档解析完成之后，根据文本内容哈希进行去重检查。
+    # 如果发现内容已存在，则将当前文档标记为失败（FAILED），避免重复处理和多余运算。
+    # doc_id: 当前待检查的文档ID
+    # status_doc: 当前文档的状态对象
+    # file_path: 文档的源路径
+    # content_hash: 解析后内容的 MD5 哈希值，用于唯一标识内容
+    # content_length: 内容长度
+    # content_data: 提取出的附加元数据
+    # pipeline_status: 用于监控全局处理状态的字典
+    # pipeline_status_lock: 并发保护锁
     async def _mark_duplicate_after_parse(
         self,
         doc_id: str,
@@ -3056,29 +3060,37 @@ class _PipelineMixin:
         pipeline_status: dict | None = None,
         pipeline_status_lock: asyncio.Lock | None = None,
     ) -> bool:
-        """Mark post-parse content duplicates and stop further processing."""
+        """检查解析后的内容哈希是否与已存在的文档重复，若重复则停止后续处理并更新状态为失败。"""
+        # 如果哈希值为空，说明内容未解析成功或无法哈希，不作去重，返回 False。
         if not content_hash:
             return False
 
+        # 调用 get_duplicate_doc_by_content_hash 辅助函数在 doc_status 数据库里匹配已有相同哈希且非当前文档的记录。
         match = await get_duplicate_doc_by_content_hash(
             self.doc_status, content_hash, doc_id
         )
+        # 如果没有匹配项，说明这是一份全新的文本，无需去重，返回 False。
         if not match:
             return False
 
+        # 如果找到匹配项，解包获取原始文档 ID 以及原始文档数据。
         original_doc_id, original_doc = match
+        # 获取原文档的 track_id（跟踪ID）和当前的 status（处理状态，如 PROCESSED）。
         original_track_id = doc_status_field(original_doc, "track_id", "")
         original_status = doc_status_field(original_doc, "status", "unknown")
+        # 获取当前时间的 ISO 格式字符串。
         now = datetime.now(timezone.utc).isoformat()
+        # 构建错误提示消息，告诉用户同一文本已经被不同的文件名上传过了。
         message = (
             "Identical content already exists under another filename. "
             f"Original doc_id: {original_doc_id}, Status: {original_status}"
         )
 
+        # 在 doc_status 中更新当前文档的记录，将其状态标为 FAILED 失败。
         await self.doc_status.upsert(
             {
                 doc_id: {
-                    "status": DocStatus.FAILED,
+                    "status": DocStatus.FAILED, # 标记状态为失败。
                     "content_summary": (
                         f"[DUPLICATE:content_hash] Original document: {original_doc_id}"
                     ),
@@ -3090,7 +3102,7 @@ class _PipelineMixin:
                     "file_path": file_path,
                     "track_id": status_doc.track_id,
                     "content_hash": content_hash,
-                    "error_msg": message,
+                    "error_msg": message, # 详细的错误/查重说明。
                     "metadata": doc_status_transition_metadata(
                         status_doc,
                         extra={

@@ -1,17 +1,23 @@
-"""Shared atomic file-write helpers.
+"""
+file_atomic.py - 原子文件写入工具
 
-Why this lives at the package root rather than under ``lightrag/kg/``:
-``lightrag.utils.write_json`` needs ``atomic_write`` to gain crash safety,
-and several ``lightrag/kg/*`` modules need both. Hosting the helpers under
-``lightrag/kg/`` would create a ``utils -> kg -> utils`` import cycle.
-Keeping this module dependency-free (stdlib only) avoids that.
+【文件作用】
+本文件提供安全的原子文件写入功能。
 
-Semantics
----------
-``atomic_write`` writes through a per-writer ``.tmp.<pid>.<tid>.<ns>`` sibling
-and renames into place with ``os.replace`` — atomic on the same filesystem on
-both POSIX (``rename(2)``) and Windows (``MoveFileEx`` with
-``MOVEFILE_REPLACE_EXISTING``). Two failure modes are handled differently:
+【什么是原子写入？】
+原子写入确保文件要么完整写入，要么完全不写入，
+不会出现"写了一半"的损坏文件。
+就像原子操作一样，不可分割。
+
+【工作原理】
+1. 先写入临时文件（.tmp.<pid>.<tid>.<ns>）
+2. 写入完成后，用 os.replace 原子性地重命名为目标文件
+3. 在 POSIX 和 Windows 上都是原子操作
+
+【为什么放在包根目录？】
+因为 lightrag.utils 和 lightrag/kg/* 都需要它，
+放在 kg/ 下会导致循环导入。
+本模块仅依赖标准库，避免依赖问题。
 
 - A Python exception (``write_fn`` raised, ``os.replace`` failed, etc.):
   ``finally`` runs, the in-flight tmp is removed best-effort, and the
@@ -23,7 +29,7 @@ both POSIX (``rename(2)``) and Windows (``MoveFileEx`` with
 
 What is *not* preserved across the inode swap done by ``os.replace``: owner,
 group, ACLs, xattrs, hard-link relationships, and any symlink-target identity.
-The mode bits (rwx) are preserved explicitly — see ``_preserve_mode``.
+The mode bits (rwx) are preserved explicitly - see ``_preserve_mode``.
 """
 
 from __future__ import annotations
@@ -48,8 +54,8 @@ def tmp_path_for(file_name: str) -> str:
     """Return a per-writer tmp sibling for ``file_name``.
 
     The suffix embeds PID, thread id, and a nanosecond timestamp so that
-    multiple concurrent writers — separate processes sharing the same working
-    directory, or multiple threads inside one process — cannot trample each
+    multiple concurrent writers - separate processes sharing the same working
+    directory, or multiple threads inside one process - cannot trample each
     other's in-flight tmp and leave a "no such file" rename error behind.
     """
     return f"{file_name}.tmp.{os.getpid()}.{threading.get_ident()}.{time.time_ns()}"
@@ -78,7 +84,7 @@ def reap_orphan_tmp_files(
 ) -> None:
     """Delete stale tmp siblings of ``file_name`` left behind by hard kills.
 
-    Default pattern matches ``glob.escape(file_name) + ".tmp.*"`` — the suffix
+    Default pattern matches ``glob.escape(file_name) + ".tmp.*"`` - the suffix
     shape produced by ``tmp_path_for``. ``extra_patterns`` accepts already-built
     glob patterns and is intended for migrating away from legacy naming
     schemes (e.g. Faiss's previous fixed ``<meta>.tmp`` suffix, which the
@@ -120,7 +126,7 @@ def atomic_write(
 
     ``write_fn`` is responsible for actually producing the file contents at
     the path it receives. It must not assume the tmp path equals ``file_name``
-    — Faiss/Nano callers rely on the tmp path being a real sibling.
+    - Faiss/Nano callers rely on the tmp path being a real sibling.
 
     On any exception from ``write_fn`` or from the rename, the tmp is removed
     best-effort and the exception propagates. The destination file is not

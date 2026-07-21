@@ -1,99 +1,139 @@
-"""
-This module contains all document-related routes for the LightRAG API.
+"""文档管理路由 —— LightRAG API 的文档上传和处理接口
+
+【文件作用】
+本文件包含所有与文档相关的 API 路由：
+- POST /documents/upload - 上传文档文件
+- POST /documents/text - 插入纯文本
+- POST /documents/texts - 批量插入文本
+- GET /documents - 获取文档列表
+- DELETE /documents/{id} - 删除文档
+- POST /documents/scan - 扫描输入目录
+- GET /documents/status - 获取处理状态
+
+【数据流】
+1. 用户上传文件 → 保存到输入目录
+2. 后台任务将文档加入处理队列
+3. 管道解析文档 → 提取实体/关系 → 构建知识图谱
+4. 用户可通过状态接口查询处理进度
+
+【DocumentManager】
+文档管理器负责：
+- 文件上传和保存
+- 输入目录扫描
+- 文件路径规范化
 """
 
-import asyncio
-import re
-import shutil
-import time
-from uuid import uuid4
+# ==================== 导入依赖 ====================
+import asyncio      # 异步编程
+import re           # 正则表达式
+import shutil       # 文件操作
+import time         # 时间
+from uuid import uuid4  # 唯一标识符生成
+# LightRAG 工具函数
 from lightrag.utils import (
-    logger,
-    get_pinyin_sort_key,
-    performance_timing_log,
-    validate_workspace,
+    logger,                  # 日志记录器
+    get_pinyin_sort_key,     # 拼音排序（中文文件名排序）
+    performance_timing_log,  # 性能计时日志
+    validate_workspace,      # 工作区验证
 )
-import aiofiles
-import traceback
-from datetime import datetime, timezone
-from pathlib import Path
-from typing import Dict, List, Optional, Any, Literal
+import aiofiles     # 异步文件操作
+import traceback    # 异常堆栈跟踪
+from datetime import datetime, timezone  # 日期时间
+from pathlib import Path  # 跨平台路径
+from typing import Dict, List, Optional, Any, Literal  # 类型提示
+# FastAPI 组件
 from fastapi import (
-    APIRouter,
-    BackgroundTasks,
-    Depends,
-    File,
-    HTTPException,
-    UploadFile,
+    APIRouter,       # 路由器（组织 API 端点）
+    BackgroundTasks, # 后台任务（异步处理文档）
+    Depends,         # 依赖注入
+    File,            # 文件上传参数
+    HTTPException,   # HTTP 异常
+    UploadFile,      # 上传文件类型
 )
+# Pydantic 数据验证（请求体验证）
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+# LightRAG 核心类
 from lightrag import LightRAG
-from lightrag.base import DocProcessingStatus, DocStatus
+from lightrag.base import DocProcessingStatus, DocStatus  # 文档状态类型
+# 常量
 from lightrag.constants import (
-    FILE_EXTRACTION_SUMMARY_PREFIX,
-    FULL_DOCS_FORMAT_PENDING_PARSE,
-    PARSED_ARTIFACT_DIR_SUFFIXES,
-    PARSED_DIR_NAME,
-    PROCESS_OPTION_CHUNK_FIXED,
-    PROCESS_OPTION_CHUNK_PARAGRAH,
-    PROCESS_OPTION_CHUNK_RECURSIVE,
-    PROCESS_OPTION_CHUNK_VECTOR,
+    FILE_EXTRACTION_SUMMARY_PREFIX,      # 文件提取摘要前缀
+    FULL_DOCS_FORMAT_PENDING_PARSE,      # 待解析格式标记
+    PARSED_ARTIFACT_DIR_SUFFIXES,        # 解析产物目录后缀
+    PARSED_DIR_NAME,                     # 解析目录名
+    PROCESS_OPTION_CHUNK_FIXED,          # 固定分块选项
+    PROCESS_OPTION_CHUNK_PARAGRAH,       # 段落分块选项
+    PROCESS_OPTION_CHUNK_RECURSIVE,      # 递归分块选项
+    PROCESS_OPTION_CHUNK_VECTOR,         # 向量分块选项
 )
+# 解析器路由工具
 from lightrag.parser.routing import (
-    FilenameParserHintError,
-    canonicalize_parser_hinted_basename,
-    chunk_strategy_key,
-    encode_parse_engine,
-    filename_parser_hint,
-    parse_process_options,
-    resolve_chunk_options,
-    resolve_parser_directives,
+    FilenameParserHintError,             # 文件名解析器提示错误
+    canonicalize_parser_hinted_basename, # 规范化带提示的文件名
+    chunk_strategy_key,                  # 分块策略键
+    encode_parse_engine,                 # 编码解析引擎
+    filename_parser_hint,                # 文件名解析器提示
+    parse_process_options,               # 解析处理选项
+    resolve_chunk_options,               # 解析分块选项
+    resolve_parser_directives,           # 解析解析器指令
 )
 from lightrag.utils import (
-    generate_track_id,
-    move_file_to_parsed_dir,
+    generate_track_id,         # 生成跟踪 ID
+    move_file_to_parsed_dir,   # 移动文件到解析目录
 )
-from lightrag.api.utils_api import get_combined_auth_dependency
-from ..config import global_args
+from lightrag.api.utils_api import get_combined_auth_dependency  # 认证依赖
+from ..config import global_args  # 全局配置
 
 
-# Function to format datetime to ISO format string with timezone information
+# ==================== 工具函数 ====================
+
+
 def format_datetime(dt: Any) -> Optional[str]:
-    """Format datetime to ISO format string with timezone information
+    """将日期时间格式化为带时区的 ISO 格式字符串
 
-    Args:
-        dt: Datetime object, string, or None
+    【作用】
+    将 datetime 对象转换为标准的 ISO 8601 格式字符串，
+    确保包含时区信息（如 "2024-01-15T10:30:00+00:00"）。
 
-    Returns:
-        ISO format string with timezone information, or None if input is None
+    参数:
+        dt: datetime 对象、字符串或 None
+
+    返回:
+        str | None: ISO 格式字符串，输入为 None 时返回 None
     """
+    # None 直接返回 None
     if dt is None:
         return None
+    # 已经是字符串，直接返回
     if isinstance(dt, str):
         return dt
 
-    # Check if datetime object has timezone information
+    # 检查 datetime 对象是否有时区信息
     if isinstance(dt, datetime):
-        # If datetime object has no timezone info (naive datetime), add UTC timezone
+        # 如果没有时区信息（naive datetime），添加 UTC 时区
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
 
-    # Return ISO format string with timezone information
+    # 返回带时区信息的 ISO 格式字符串
     return dt.isoformat()
 
 
-# NOTE: the APIRouter instance is created INSIDE `create_document_routes`
-# (not at module scope). A module-level router is shared across processes,
-# and re-running the factory — which the test suite does to validate
-# create_app for different `--api-prefix` values — would re-decorate the
-# same router each time, accumulating duplicate routes and triggering
-# FastAPI's "Duplicate Operation ID" warnings.
+# 【重要设计说明】
+# APIRouter 实例在 create_document_routes 函数内部创建（而不是模块级别）。
+# 原因：模块级路由器会在进程间共享，如果重复运行工厂函数
+# （测试套件会这样做以验证不同的 --api-prefix 值），
+# 会在同一个路由器上重复注册路由，导致重复路由和
+# FastAPI 的 "Duplicate Operation ID" 警告。
 
-# Temporary file prefix
+# ==================== 常量定义 ====================
+# 临时文件前缀（上传过程中的临时文件）
 temp_prefix = "__tmp__"
+# 未知文件来源标记
 UNKNOWN_FILE_SOURCE = "unknown_source"
+# 旧版空文件路径哨兵值
 LEGACY_EMPTY_FILE_PATH_SENTINELS = {"", "no-file-path"}
+# 归档文件后缀正则（如 _001 或 _1234567890）
 ARCHIVED_FILE_SUFFIX_RE = re.compile(r"_(?:\d{3}|\d{10,})$")
 
 
@@ -1080,28 +1120,23 @@ class DocumentManager:
         return parser_engine_supports_suffix(engine, parser_suffix(filename))
 
 
+# 函数：验证文件路径安全性，以防范路径遍历攻击（Path Traversal）
+# 【什么是路径遍历攻击？】
+# 恶意用户可以通过在路径中输入 "../" 或者 "..\" 等相对路径跳出安全沙箱，访问服务器的任意系统敏感文件。
+# file_path_str: 待验证的候选路径字符串
+# base_dir: 必须限定的基准安全目录
 def validate_file_path_security(file_path_str: str, base_dir: Path) -> Optional[Path]:
-    """
-    Validate file path security to prevent Path Traversal attacks.
-
-    Args:
-        file_path_str: The file path string to validate
-        base_dir: The base directory that the file must be within
-
-    Returns:
-        Path: Safe file path if valid, None if unsafe or invalid
-    """
+    # 如果路径字符串为空，则返回 None。
     if not file_path_str or not file_path_str.strip():
         return None
 
     try:
-        # Clean the file path string
+        # 去除首尾的空格。
         clean_path_str = file_path_str.strip()
 
-        # Check for obvious path traversal patterns before processing
-        # This catches both Unix (..) and Windows (..\) style traversals
+        # 检查是否包含 ".." 这种向上一级级目录遍历的模式。
         if ".." in clean_path_str:
-            # Additional check for Windows-style backslash traversal
+            # 额外防范 Windows 特有的反斜杠形式（如 \..\ 或是以 ..\ 开头）。
             if (
                 "\\..\\" in clean_path_str
                 or clean_path_str.startswith("..\\")
@@ -1112,24 +1147,24 @@ def validate_file_path_security(file_path_str: str, base_dir: Path) -> Optional[
                 # )
                 return None
 
-        # Normalize path separators (convert backslashes to forward slashes)
-        # This helps handle Windows-style paths on Unix systems
+        # 规范化分隔符：将所有 Windows 的反斜杠 \ 统一替换为正斜杠 /，有助于跨平台安全解析。
         normalized_path = clean_path_str.replace("\\", "/")
 
-        # Create path object and resolve it (handles symlinks and relative paths)
+        # 利用 Path().resolve() 获取解析所有相对路径和符号链接后的真实物理绝对路径。
         candidate_path = (base_dir / normalized_path).resolve()
+        # 获取基准目录的真实绝对路径。
         base_dir_resolved = base_dir.resolve()
 
-        # Check if the resolved path is within the base directory
+        # is_relative_to: 检查候选路径 candidate_path 是否是 base_dir_resolved 的子路径。
+        # 如果不是，说明用户试图越界到沙箱之外。
         if not candidate_path.is_relative_to(base_dir_resolved):
-            # logger.warning(
-            #     f"Security violation: Path traversal attempt detected - {file_path_str}"
-            # )
             return None
 
+        # 安全无虞，返回解析后的路径对象。
         return candidate_path
 
     except (OSError, ValueError, Exception) as e:
+        # 捕捉异常（如路径格式非法）并输出警告日志，最后返回 None。
         logger.warning(f"Invalid file path detected: {file_path_str} - {str(e)}")
         return None
 
@@ -2728,50 +2763,53 @@ def create_document_routes(
                     ),
                 )
 
-            # Async streaming write with size check
+            # 异步流式文件写入并配合实时文件大小校验。
             bytes_written = 0
-            chunk_size = 1024 * 1024  # 1MB chunks
-            needs_cleanup = False
+            chunk_size = 1024 * 1024  # 设定每次读取的缓冲区大小为 1MB。
+            needs_cleanup = False # 标志位：若文件超大需在最后删除未写完的磁盘文件。
 
+            # aiofiles.open: 异步打开文件，避免在文件写入时阻塞 FastAPI 的单线程异步事件循环。
             async with aiofiles.open(file_path, "wb") as out_file:
                 while True:
-                    # Read chunk from upload stream
+                    # 异步从上传流中读取 1MB 的块数据。
                     chunk = await file.read(chunk_size)
+                    # 如果读到了文件末尾（空字节），退出循环。
                     if not chunk:
                         break
 
-                    # Check size limit during streaming (if not checked before)
+                    # 如果配置了上传最大限制，累加已写字节数进行实时监控。
                     if (
                         global_args.max_upload_size is not None
                         and global_args.max_upload_size > 0
                     ):
                         bytes_written += len(chunk)
+                        # 一旦超出最大尺寸，立即触发清理，并跳出写入循环。
                         if bytes_written > global_args.max_upload_size:
                             needs_cleanup = True
                             break
 
-                    # Write chunk to file
+                    # 将当前块数据异步写入磁盘目标路径。
                     await out_file.write(chunk)
 
-            # Cleanup after file is closed
+            # 在关闭文件句柄后执行清理逻辑。
             if needs_cleanup:
                 try:
+                    # unlink(): 物理删除超限文件。
                     file_path.unlink()
                 except Exception as cleanup_error:
                     logger.error(
                         f"Error cleaning up oversized file {safe_filename}: {cleanup_error}"
                     )
 
+                # 抛出 413 异常（请求实体过大）。
                 raise HTTPException(
                     status_code=413,
                     detail=f"File too large. Maximum size: {global_args.max_upload_size / 1024 / 1024:.1f}MB, uploaded: {bytes_written / 1024 / 1024:.1f}MB",
                 )
 
+            # 上传成功，生成以 "upload" 为前缀的唯一追踪 ID。
             track_id = generate_track_id("upload")
 
-            # Bg task: enqueue + trigger processing, then release the slot.
-            # ``pipeline_index_file`` does both: it calls
-            # ``pipeline_enqueue_file`` (writes doc_status / full_docs) and
             # then ``apipeline_process_enqueue_documents``.  The latter is
             # safe to invoke even when the loop is already busy — it
             # collapses to a ``request_pending=True`` nudge and returns,

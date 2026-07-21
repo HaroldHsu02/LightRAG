@@ -1,8 +1,28 @@
-import os
-import numpy as np
-import pipmaster as pm  # Pipmaster for dynamic library install
+"""
+voyageai.py - Voyage AI 嵌入接口
 
-# Add Voyage AI import
+【文件作用】
+本文件实现了与 Voyage AI API 的交互：
+- voyage_embed(): 文本嵌入（将文本转为向量）
+
+【什么是 Voyage AI？】
+Voyage AI 是一家专注于嵌入模型的公司，
+提供高质量的文本嵌入服务，特别适合检索场景。
+
+【核心特性】
+1. 自动重试：网络错误、速率限制、服务器错误时自动重试
+2. 支持批量嵌入
+3. 支持输入类型区分（query vs document）
+"""
+
+# 导入 os - 操作系统接口（读取环境变量，如 VOYAGE_API_KEY）
+import os
+# 导入 numpy - 数值计算库（向量操作）
+import numpy as np
+# 导入 pipmaster - 自动安装缺失依赖
+import pipmaster as pm
+
+# 自动安装 voyageai 库（如果尚未安装）
 if not pm.is_installed("voyageai"):
     pm.install("voyageai")
 

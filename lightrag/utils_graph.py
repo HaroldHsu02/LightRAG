@@ -1,18 +1,41 @@
+"""
+utils_graph.py - 知识图谱操作工具函数
+
+【文件作用】
+本文件提供知识图谱的各种操作工具函数：
+- 实体/关系的增删改查
+- 图存储和向量存储的一致性维护
+- 批量图操作
+- 实体/关系删除和清理
+
+【在 LightRAG 中的作用】
+这些函数被 LightRAG 主类和 API 路由调用，
+提供对知识图谱的底层操作能力。
+"""
+
+# 启用延迟注解求值
 from __future__ import annotations
 
+# 导入 time - 时间模块（性能计时）
 import time
+# 导入 asyncio - 异步编程
 import asyncio
+# 导入类型提示工具
 from typing import Any, cast
 
+# 导入删除结果数据类
 from .base import DeletionResult
+# 导入存储键控锁（为每个实体/关系创建独立的锁）
 from .kg.shared_storage import get_storage_keyed_lock
+# 导入图字段分隔符常量
 from .constants import GRAPH_FIELD_SEP
+# 导入工具函数
 from .utils import (
-    VectorStorageConsistencyError,
-    compute_mdhash_id,
-    logger,
-    make_relation_vdb_ids,
-    safe_vdb_operation_with_exception,
+    VectorStorageConsistencyError,  # 向量存储一致性错误
+    compute_mdhash_id,              # 计算 MD5 哈希 ID
+    logger,                         # 日志记录器
+    make_relation_vdb_ids,          # 生成关系向量数据库 ID
+    safe_vdb_operation_with_exception,  # 安全的向量数据库操作
 )
 from .base import StorageNameSpace
 

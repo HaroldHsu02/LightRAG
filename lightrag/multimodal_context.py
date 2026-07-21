@@ -1,18 +1,22 @@
-"""Surrounding-context enrichment for native multimodal sidecars.
+"""
+multimodal_context.py - 多模态 Sidecar 的上下文富化模块
 
-See ``docs/NativeMultimodalSurroundingContextPlan-zh.md``.
+【文件作用】
+本文件为原生多模态 sidecar（图片/表格/公式的分析结果）添加周围上下文。
 
-For each entry in ``drawings.json`` / ``tables.json`` / ``equations.json``,
-this module locates the matching ``<drawing … id="…" … />``,
-``<table … id="…" …>…</table>`` / table ``<cite refid="…">`` or
-``<equation … id="…" …>…</equation>`` inside the *single*
-``blocks.jsonl`` content row referenced by the entry's ``blockid``, then
-extracts up to ``max_tokens`` of leading and trailing text from the same
-row (without crossing block rows).
+【什么是“周围上下文”？】
+当文档中有一张图片时，图片前后的文字往往能提供重要信息。
+例如："如图 1 所示，..." 这样的文字帮助理解图片内容。
+本模块提取图片/表格/公式前后的文本，作为额外上下文。
 
-Sidecar entries gain an optional ``surrounding`` field:
+【工作原理】
+1. 对于 drawings.json / tables.json / equations.json 中的每个条目
+2. 在 blocks.jsonl 中找到对应的块
+3. 提取该块前后的文本（不超过 max_tokens）
+4. 将结果存入 sidecar 条目的 "surrounding" 字段
 
-    {
+详见 docs/NativeMultimodalSurroundingContextPlan-zh.md
+"""
       "leading":  "…",
       "trailing": "…"
     }
