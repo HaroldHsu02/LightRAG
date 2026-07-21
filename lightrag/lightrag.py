@@ -517,10 +517,6 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
     )
 
     # ==================== 文本分块配置 ====================
-    # 【什么是文本分块？】
-    # 文档通常很长，不能直接发给 LLM（有 token 限制）。
-    # 分块就是把长文档切成多个小片段（chunk），每个片段可以独立处理。
-    # 分块策略影响检索质量：太大则不精确，太小则丢失上下文。
 
     # 每个文本块的最大 token 数（分块时如果超过这个大小就会继续切分）
     # None 表示使用 addon_params['chunker']['chunk_token_size'] 中的配置
@@ -536,9 +532,6 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
     (``self.chunk_token_size``) keep working."""
 
     # 相邻文本块之间的重叠 token 数
-    # 【为什么要重叠？】
-    # 如果一句话刚好被切在两个块的边界，重叠可以确保这句话在两个块中都完整存在，
-    # 避免丢失边界处的语义信息。
     chunk_overlap_token_size: int | None = field(default=None)
     """Number of overlapping tokens between consecutive text chunks (F-strategy semantics).
 
@@ -636,15 +629,8 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
     """
 
     # ==================== 嵌入（Embedding）配置 ====================
-    # 【什么是嵌入（Embedding）？】
-    # 嵌入是将文本转换为一组数字（向量）的过程。
-    # 语义相近的文本，其向量在数学空间中也相近。
-    # 这是实现"语义搜索"的基础——不只看关键词是否匹配，而是理解含义是否相近。
 
-    # 嵌入函数 - 将文本转换为向量的函数（必须在使用前设置）
-    # 例如 OpenAI 的 text-embedding-3-small 模型
     embedding_func: EmbeddingFunc | None = field(default=None)
-    """Function for computing text embeddings. Must be set before use."""
 
     # 嵌入模型的 token 限制（自动从 embedding_func.max_token_size 获取）
     # init=False 表示这个字段不通过构造函数传入，而是内部自动设置
@@ -682,12 +668,8 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
     )
 
     # ==================== LLM（大语言模型）配置 ====================
-    # 【什么是 LLM？】
-    # LLM = Large Language Model，大语言模型（如 GPT-4、Claude 等）。
-    # LightRAG 用 LLM 来：1) 从文档中提取实体和关系  2) 生成最终答案  3) 生成摘要
 
-    # LLM 模型函数 - 用于与大语言模型交互的函数（必须在使用前设置）
-    # 例如 gpt_4o_mini_complete、ollama_model_complete 等
+
     llm_model_func: Callable[..., object] | None = field(default=None)
     """Function for interacting with the large language model (LLM). Must be set before use."""
 
