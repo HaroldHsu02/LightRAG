@@ -1,26 +1,32 @@
-"""文档管理路由 —— LightRAG API 的文档上传和处理接口
+"""文档管理路由 —— LightRAG API 的文档上传、切块配置、扫描、去重、并发锁屏障与持久化入库接口
 
-【文件作用】
-本文件包含所有与文档相关的 API 路由：
-- POST /documents/upload - 上传文档文件
-- POST /documents/text - 插入纯文本
-- POST /documents/texts - 批量插入文本
-- GET /documents - 获取文档列表
-- DELETE /documents/{id} - 删除文档
-- POST /documents/scan - 扫描输入目录
-- GET /documents/status - 获取处理状态
+【文件作用与核心职责】
+本文件包含 LightRAG 系统中所有与文档生命周期管理相关的 FastAPI 路由与底层后台任务控制逻辑：
+- POST /documents/upload - 上传文档物理文件（支持多种文件格式与独立解析引擎提示）
+- POST /documents/text - 插入单条纯文本（支持为该文本指定自定义切块策略与参数）
+- POST /documents/texts - 批量插入纯文本列表（支持指定共享切块配置）
+- GET /documents - 获取全量文档状态列表（已弃用，建议迁移至 /documents/paginated）
+- POST /documents/paginated - 分页查询文档状态列表（支持状态组合过滤、自定义排序与性能统计）
+- GET /documents/status_counts - 获取各状态文档数量统计数据
+- GET /documents/track_status/{track_id} - 按 tracking ID 查询关联文档的处理进度与明细
+- DELETE /documents/{id} - 异步删除单条/多条文档（及其对应的文本块、向量与图结构）
+- DELETE /documents - 销毁并清空系统所有文档、实体、关系、向量存储与输入目录物理文件
+- POST /documents/scan - 手动触发输入目录扫描并自动入队新文件
+- POST /documents/reprocess_failed - 重新处理失败或异常中断的文档
+- POST /documents/cancel_pipeline - 取消当前正在运行的文档处理管道
+- POST /documents/clear_cache - 清理 LLM 响应提取缓存
+- GET /documents/pipeline_status - 查询文档处理管道的实时运行状态与运行日志历史
 
-【数据流】
-1. 用户上传文件 → 保存到输入目录
-2. 后台任务将文档加入处理队列
-3. 管道解析文档 → 提取实体/关系 → 构建知识图谱
-4. 用户可通过状态接口查询处理进度
+【并发屏障与状态隔离机制】
+为保证高并发下的数据一致性与崩溃恢复能力，本文件通过 `pipeline_status` 命名空间共享锁实现了细粒度的读写屏障：
+1. `busy`: 标识管道主处理循环或销毁性任务（清空/删除）正在运行。
+2. `destructive_busy`: 标识当前有销毁性任务（如 /documents/clear 或 delete_document）在运行，强制拒绝一切新的文件/文本入队。
+3. `scanning`: 标识扫描输入目录任务正在运行（覆盖整个扫描与索引生命周期）。
+4. `scanning_exclusive`: 仅在扫描的文件分类比对阶段置为 True，此时禁止新文件入队以防竞态。分类完成后释放该排他锁，允许并发上传。
+5. `pending_enqueues`: 正在入队但尚未写入数据库的等待任务数计数器。
 
-【DocumentManager】
-文档管理器负责：
-- 文件上传和保存
-- 输入目录扫描
-- 文件路径规范化
+【安全防护】
+- 文件名路径遍历防范：所有上传和路径操作均通过 `sanitize_filename` 与 `validate_file_path_security` 规范化校验，防止利用 `../` 越界读取或写文件。
 """
 
 # ==================== 导入依赖 ====================
@@ -138,7 +144,18 @@ ARCHIVED_FILE_SUFFIX_RE = re.compile(r"_(?:\d{3}|\d{10,})$")
 
 
 def normalize_file_path(file_path: str | None) -> str:
-    """Normalize missing document sources to a single non-null sentinel."""
+    """规范化缺失或特殊的文档来源路径为单一的非空哨兵值。
+
+    【逻辑说明】
+    处理缺失或非标准的文档来源标识（如 None、空字符串或旧版哨兵值 "no-file-path"），
+    统一将其映射为标准的 UNKNOWN_FILE_SOURCE 标记；对于有效路径，剥离解析引擎提示并返回规范化的基准文件名。
+
+    参数:
+        file_path: 待规范化的文档路径或来源标识（可为 None）
+
+    返回:
+        str: 规范化后的路径字符串；若路径为空或非法则返回 UNKNOWN_FILE_SOURCE
+    """
     if file_path is None:
         return UNKNOWN_FILE_SOURCE
 
@@ -156,18 +173,24 @@ def is_valid_file_source(file_source: str | None) -> bool:
 
 
 def sanitize_filename(filename: str, input_dir: Path) -> str:
-    """
-    Sanitize uploaded filename to prevent Path Traversal attacks.
+    r"""清理并规范化上传的文件名，防止路径遍历攻击（Path Traversal）。
 
-    Args:
-        filename: The original filename from the upload
-        input_dir: The target input directory
+    【安全防护逻辑】
+    1. 校验文件名非空；
+    2. 移除路径分隔符 `/` 与 `\`，剥离相对路径跳跃符 `..`；
+    3. 过滤 ASCII 32 以下的控制字符与 NULL 字节；
+    4. 剥离首尾空格与圆点 `.`；
+    5. 拼接输入目录 Path 后使用 resolve() 获取真实物理绝对路径，校验其严格包含在输入目录下。
 
-    Returns:
-        str: Sanitized filename that is safe to use
+    参数:
+        filename: 客户端上传的原始文件名
+        input_dir: 目标安全输入目录
 
-    Raises:
-        HTTPException: If the filename is unsafe or invalid
+    返回:
+        str: 清洗后的安全文件名
+
+    异常:
+        HTTPException(400): 当文件名为空、字符非法或包含目录越界攻击时抛出
     """
     # Basic validation
     if not filename or not filename.strip():
@@ -201,15 +224,12 @@ def sanitize_filename(filename: str, input_dir: Path) -> str:
 
 
 class ScanResponse(BaseModel):
-    """Response model for document scanning operation
+    """文档扫描操作的响应数据模型
 
-    Attributes:
-        status: Status of the scanning operation.  ``scanning_started`` when
-            a new background scan has been scheduled;
-            ``scanning_skipped_pipeline_busy`` when the request was rejected
-            because indexing or another scan is already running.
-        message: Optional message with additional details
-        track_id: Tracking ID for monitoring scanning progress
+    属性:
+        status: 扫描操作状态。`scanning_started` 表示后台扫描已启动；`scanning_skipped_pipeline_busy` 表示由于管道忙碌或已有扫描在运行而被跳过。
+        message: 包含附加详细信息的可选消息。
+        track_id: 用于监控扫描进度的追踪 ID。
     """
 
     status: Literal["scanning_started", "scanning_skipped_pipeline_busy"] = Field(
@@ -232,12 +252,12 @@ class ScanResponse(BaseModel):
 
 
 class ReprocessResponse(BaseModel):
-    """Response model for reprocessing failed documents operation
+    """重新处理失败文档操作的响应数据模型
 
-    Attributes:
-        status: Status of the reprocessing operation
-        message: Message describing the operation result
-        track_id: Always empty string. Reprocessed documents retain their original track_id.
+    属性:
+        status: 重新处理操作状态（`reprocessing_started`）。
+        message: 描述操作结果的信息。
+        track_id: 始终为空字符串。重新处理的文档保持其初始上传时的原始 track_id。
     """
 
     status: Literal["reprocessing_started"] = Field(
@@ -261,11 +281,11 @@ class ReprocessResponse(BaseModel):
 
 
 class CancelPipelineResponse(BaseModel):
-    """Response model for pipeline cancellation operation
+    """管道取消请求的响应数据模型
 
-    Attributes:
-        status: Status of the cancellation request
-        message: Message describing the operation result
+    属性:
+        status: 取消请求状态（`cancellation_requested` 或 `not_busy`）。
+        message: 描述操作结果的信息。
     """
 
     status: Literal["cancellation_requested", "not_busy"] = Field(
@@ -292,15 +312,11 @@ TextChunkingStrategy = Literal[
 
 
 class _StrictChunkParams(BaseModel):
-    """Base for per-strategy chunking params.
+    """按策略切块参数的基础模型。
 
-    ``strict=True`` rejects the Pydantic-v2 lax coercions that would
-    otherwise let malformed requests through and fail later in the
-    background chunker: bool-as-int (``true`` -> 1), numeric strings
-    (``"5"`` -> 5), float-as-int.  ``extra="forbid"`` turns unknown keys
-    into a 422 (replacing a hand-rolled allow-list).  ``chunk_token_size``
-    is shared by every strategy; ``None`` means "not supplied — fall back
-    to ``addon_params``/env default at process time".
+    `strict=True` 禁用 Pydantic-v2 的宽松隐式转换（如将 `"5"` 转为 `5`），确保格式错误的请求在同步解析阶段即被拒绝（HTTP 422）。
+    `extra="forbid"` 自动将未定义的额外键转换为 422 错误。
+    `chunk_token_size` 为所有策略共享；`None` 表示继承全局默认配置。
     """
 
     model_config = ConfigDict(extra="forbid", strict=True)
@@ -408,12 +424,9 @@ _CHUNKING_PARAMS_MODEL: dict[str, type[_StrictChunkParams]] = {
 
 
 class TextChunkingConfig(BaseModel):
-    """Chunking strategy + strategy-specific params for a text insert.
+    """文本插入时的切块策略与策略专用参数配置模型。
 
-    Validation is delegated to the per-strategy typed model so unknown
-    keys, wrong types, and out-of-range values all raise synchronously
-    during request parsing (HTTP 422) — never later in the background
-    indexing task, where the HTTP response has already been sent.
+    校验逻辑委托给按策略划分的强类型模型，因此非法键、错误类型与越界数值均在请求解析阶段同步抛出 HTTP 422 异常。
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -436,13 +449,12 @@ class TextChunkingConfig(BaseModel):
 
 
 class InsertTextRequest(BaseModel):
-    """Request model for inserting a single text document
+    """插入单条纯文本文档的请求数据模型
 
-    Attributes:
-        text: The text content to be inserted into the RAG system
-        file_source: Source of the text (optional)
-        chunking: Optional chunking strategy + params; omit to keep the
-            default fixed-token behavior and addon_params defaults.
+    属性:
+        text: 要插入 RAG 系统的纯文本内容
+        file_source: 文本的来源标识或虚构文件名（可选，但索引时必须可识别）
+        chunking: 可选的切块策略与参数配置；省略时使用默认固定 Token 切块
     """
 
     text: str = Field(
@@ -487,11 +499,12 @@ class InsertTextRequest(BaseModel):
 
 
 class InsertTextsRequest(BaseModel):
-    """Request model for inserting multiple text documents
+    """批量插入多条纯文本文档的请求数据模型
 
-    Attributes:
-        texts: List of text contents to be inserted into the RAG system
-        file_sources: Sources of the texts (optional)
+    属性:
+        texts: 要插入 RAG 系统的纯文本内容列表
+        file_sources: 每条文本对应的来源标识或文件名列表（可选）
+        chunking: 共享的切块策略与参数配置；省略时使用默认固定 Token 切块
     """
 
     texts: list[str] = Field(
@@ -541,15 +554,12 @@ class InsertTextsRequest(BaseModel):
 
 
 class InsertResponse(BaseModel):
-    """Response model for document insertion operations
+    """文档与文本插入操作的统一响应数据模型
 
-    Attributes:
-        status: Status of the operation (success, partial_success, failure).
-            Same-name conflicts are rejected with HTTP 409 rather than being
-            reported as a "duplicated" 200 response, so this field never
-            takes that value any more.
-        message: Detailed message describing the operation result
-        track_id: Tracking ID for monitoring processing status
+    属性:
+        status: 操作状态（`success`, `partial_success`, `failure`）
+        message: 描述操作结果的详细消息
+        track_id: 用于监控后台处理状态的追踪 ID
     """
 
     status: Literal["success", "partial_success", "failure"] = Field(
@@ -570,11 +580,11 @@ class InsertResponse(BaseModel):
 
 
 class ClearDocumentsResponse(BaseModel):
-    """Response model for document clearing operation
+    """清空系统所有文档与图谱存储的响应数据模型
 
-    Attributes:
-        status: Status of the clear operation
-        message: Detailed message describing the operation result
+    属性:
+        status: 操作状态（`success`, `partial_success`, `busy`, `fail`）
+        message: 描述操作结果的详细消息
     """
 
     status: Literal["success", "partial_success", "busy", "fail"] = Field(
@@ -593,21 +603,14 @@ class ClearDocumentsResponse(BaseModel):
 
 
 class ClearCacheRequest(BaseModel):
-    """Request model for clearing cache
-
-    This model is kept for API compatibility but no longer accepts any parameters.
-    All cache will be cleared regardless of the request content.
+    """清理 LLM 响应缓存的请求数据模型（出于 API 兼容性保留）
     """
 
     model_config = ConfigDict(json_schema_extra={"example": {}})
 
 
 class ClearCacheResponse(BaseModel):
-    """Response model for cache clearing operation
-
-    Attributes:
-        status: Status of the clear operation
-        message: Detailed message describing the operation result
+    """清理 LLM 响应缓存的响应数据模型
     """
 
     status: Literal["success", "fail"] = Field(
@@ -712,10 +715,7 @@ class DocStatusResponse(BaseModel):
 
 
 class DocsStatusesResponse(BaseModel):
-    """Response model for document statuses
-
-    Attributes:
-        statuses: Dictionary mapping document status to lists of document status responses
+    """按处理状态（PENDING, PROCESSING, PROCESSED 等）分组的文档状态列表响应模型
     """
 
     statuses: Dict[DocStatus, List[DocStatusResponse]] = Field(
@@ -779,13 +779,13 @@ class DocsStatusesResponse(BaseModel):
 
 
 class TrackStatusResponse(BaseModel):
-    """Response model for tracking document processing status by track_id
+    """按 track_id 追踪文档处理进度的响应模型
 
-    Attributes:
-        track_id: The tracking ID
-        documents: List of documents associated with this track_id
-        total_count: Total number of documents for this track_id
-        status_summary: Count of documents by status
+    属性:
+        track_id: 追踪 ID
+        documents: 与此 track_id 关联的文档状态列表
+        total_count: 关联文档总数
+        status_summary: 按状态统计的文档数量字典
     """
 
     track_id: str = Field(description="The tracking ID")
@@ -822,15 +822,7 @@ class TrackStatusResponse(BaseModel):
 
 
 class DocumentsRequest(BaseModel):
-    """Request model for paginated document queries
-
-    Attributes:
-        status_filter: Legacy single-status filter, ignored when status_filters is set
-        status_filters: Filter by multiple document statuses, None for all statuses
-        page: Page number (1-based)
-        page_size: Number of documents per page (10-200)
-        sort_field: Field to sort by ('created_at', 'updated_at', 'id', 'file_path')
-        sort_direction: Sort direction ('asc' or 'desc')
+    """分页查询文档状态列表的请求数据模型
     """
 
     status_filter: Optional[DocStatus] = Field(
@@ -865,15 +857,7 @@ class DocumentsRequest(BaseModel):
 
 
 class PaginationInfo(BaseModel):
-    """Pagination information
-
-    Attributes:
-        page: Current page number
-        page_size: Number of items per page
-        total_count: Total number of items
-        total_pages: Total number of pages
-        has_next: Whether there is a next page
-        has_prev: Whether there is a previous page
+    """分页元数据模型
     """
 
     page: int = Field(description="Current page number")
@@ -898,12 +882,7 @@ class PaginationInfo(BaseModel):
 
 
 class PaginatedDocsResponse(BaseModel):
-    """Response model for paginated document queries
-
-    Attributes:
-        documents: List of documents for the current page
-        pagination: Pagination information
-        status_counts: Count of documents by status for all documents
+    """分页查询文档列表的响应数据模型
     """
 
     documents: List[DocStatusResponse] = Field(
@@ -953,10 +932,7 @@ class PaginatedDocsResponse(BaseModel):
 
 
 class StatusCountsResponse(BaseModel):
-    """Response model for document status counts
-
-    Attributes:
-        status_counts: Count of documents by status
+    """文档各处理状态数量统计的响应模型
     """
 
     status_counts: Dict[str, int] = Field(description="Count of documents by status")
@@ -977,20 +953,7 @@ class StatusCountsResponse(BaseModel):
 
 
 class PipelineStatusResponse(BaseModel):
-    """Response model for pipeline status
-
-    Attributes:
-        autoscanned: Whether auto-scan has started
-        busy: Whether the pipeline is currently busy
-        job_name: Current job name (e.g., indexing files/indexing texts)
-        job_start: Job start time as ISO format string with timezone (optional)
-        docs: Total number of documents to be indexed
-        batchs: Number of batches for processing documents
-        cur_batch: Current processing batch
-        request_pending: Flag for pending request for processing
-        latest_message: Latest message from pipeline processing
-        history_messages: List of history messages
-        update_status: Status of update flags for all namespaces
+    """文档处理管道运行状态与运行日志的响应模型
     """
 
     autoscanned: bool = False
@@ -1039,19 +1002,7 @@ class DocumentManager:
 
     @property
     def supported_extensions(self) -> tuple:
-        """Suffixes accepted for an unhinted filename, derived live.
-
-        A suffix is advertised only when it is *routable without extra
-        directives*: the engine that ``resolve_file_parser_engine`` picks for
-        a bare ``x.<suffix>`` (filename hint absent; ``LIGHTRAG_PARSER``
-        rules + default apply) must itself support the suffix. This keeps
-        "uploadable" aligned with "will actually parse": e.g. mineru's
-        ``png`` joins only when its endpoint is configured AND a routing
-        rule (or per-file hint, see ``is_supported_file``) sends pngs to it
-        — otherwise the default ``legacy`` engine would fail the suffix gate
-        at the parse stage. A default deployment equals the local engines'
-        (legacy ∪ native) types; no hardcoded list to keep in sync.
-        """
+        """动态获取当前环境注册并可用的解析引擎直接支持的文件扩展名元组。"""
         from lightrag.parser.registry import available_engine_suffixes
         from lightrag.parser.routing import (
             parser_engine_supports_suffix,
@@ -1066,13 +1017,7 @@ class DocumentManager:
         return tuple(out)
 
     def scan_directory_for_new_files(self) -> List[Path]:
-        """Scan input directory for new, routable files.
-
-        Globs over every *available* engine suffix (capability surface, so a
-        hint-carrying file like ``img.[mineru].png`` is discoverable even
-        when bare ``.png`` is not advertised), then keeps only files whose
-        resolved engine actually supports them (``is_supported_file``).
-        """
+        """扫描输入目录中所有可以被解析引擎路由并解析的新文件列表。"""
         from lightrag.parser.registry import available_engine_suffixes
         from lightrag.parser.routing import FilenameParserHintError
 
@@ -1098,18 +1043,7 @@ class DocumentManager:
         self.indexed_files.add(file_path)
 
     def is_supported_file(self, filename: str) -> bool:
-        """True when THIS filename routes to an engine that can parse it.
-
-        Resolves the engine for the concrete name — so a per-file hint
-        (``img.[mineru].png``) is honoured — and checks the resolved engine
-        supports the suffix. A bare suffix that would fall through to the
-        default ``legacy`` engine is rejected here instead of failing later
-        at the parse worker's suffix gate.
-
-        Raises :class:`FilenameParserHintError` for a malformed hint —
-        callers surface it (upload → HTTP 400 with the detailed message;
-        scan passes the file through so enqueue emits an error document).
-        """
+        """检查当前文件名（包括带有解析器提示的文件名）是否能成功路由到可解析它的解析引擎。"""
         from lightrag.parser.routing import (
             parser_engine_supports_suffix,
             parser_suffix,
@@ -1170,7 +1104,7 @@ def validate_file_path_security(file_path_str: str, base_dir: Path) -> Optional[
 
 
 def get_doc_status_value(doc_status: Any) -> str:
-    """Read status from dict or DocProcessingStatus-like objects."""
+    """从字典或 DocProcessingStatus 状态对象中安全读取文档状态字符串。"""
     status = (
         doc_status.get("status")
         if isinstance(doc_status, dict)
@@ -1182,7 +1116,7 @@ def get_doc_status_value(doc_status: Any) -> str:
 
 
 def get_doc_track_id(doc_status: Any) -> str:
-    """Read track_id from dict or DocProcessingStatus-like objects."""
+    """从字典或 DocProcessingStatus 状态对象中安全读取 track_id 字符串。"""
     track_id = (
         doc_status.get("track_id")
         if isinstance(doc_status, dict)
@@ -1194,7 +1128,13 @@ def get_doc_track_id(doc_status: Any) -> str:
 async def get_existing_doc_by_file_path_candidates(
     doc_status: Any, file_path: Path | str
 ) -> dict[str, Any] | None:
-    """Find an existing document by canonical basename."""
+    """通过规范化的基准文件名在 doc_status 中检索现有文档记录。
+
+    【执行步骤】
+    1. 将输入路径转换为规范化文件名（剥离解析器提示，如 abc.[mineru].docx -> abc.docx）；
+    2. 若规范化路径属于未知来源（UNKNOWN_FILE_SOURCE），立即返回 None；
+    3. 调用 doc_status.get_doc_by_file_basename 执行异步精确查询，找到对应的旧文档记录数据。
+    """
     basename = normalize_file_path(str(file_path))
     if basename == UNKNOWN_FILE_SOURCE:
         return None
@@ -1206,48 +1146,21 @@ async def get_existing_doc_by_file_path_candidates(
 
 
 async def _reserve_enqueue_slot(rag: LightRAG) -> bool:
-    """Atomically check exclusive-writer state and reserve a
-    pending-enqueue slot.
+    """原子性校验独占写状态并预约一个 pending-enqueue 入队槽位。
 
-    Concurrent enqueues are permitted while the processing loop is
-    running — the loop is notified via ``request_pending`` and picks up
-    newly-enqueued docs after its current batch.  This includes the
-    scan task's processing phase: once classification is done, the
-    scan transitions to driving the processing pipeline like any
-    other enqueuer, and uploads can land alongside it.
+    【并发锁隔离设计】
+    在 `pipeline_status` 共享命名空间锁下，原子性校验以下 2 项屏障：
+    1. `scanning_exclusive`: 扫描任务正处于文件分类比对阶段，禁止新文件/文本并发入队（抛出 HTTP 409 冲突异常）；
+    2. `destructive_busy`: 全量清空（clear）或单文档删除正在执行，存储正在 teardown，禁止新文件/文本并发入队（抛出 HTTP 409 冲突异常）。
 
-    Two states block new uploads/inserts:
+    校验通过后累加 `pending_enqueues` 计数器加 1，告知后台扫描任务当前有请求正在 mid-flight 准备入队。
 
-    - ``scanning_exclusive``: scan task is in its CLASSIFICATION
-      phase — reading doc_status to classify files (PROCESSED →
-      archive, FAILED-without-full_docs → retry-as-new, etc.) and
-      possibly deleting stale stubs.  Concurrent enqueue would race
-      against scan's reads / stub deletions.  ``scanning`` alone
-      (the processing phase) does NOT block uploads.
-    - ``destructive_busy``: a /documents/clear or per-doc delete is in
-      flight.  These DROP storages and remove input files; an enqueue
-      accepted in this window would write to a storage that is being
-      torn down and silently lose the document after the client saw
-      success.
+    参数:
+        rag: LightRAG 实例对象
 
-    ``pending_enqueues`` is incremented so the scan endpoint can refuse
-    while bg tasks are mid-enqueue.  The counter does NOT gate
-    ``apipeline_process_enqueue_documents`` — concurrent processing is
-    explicitly allowed and is what makes "upload while pipeline is
-    busy" possible.
-
-    A workspace whose ``pipeline_status`` has never been initialised
-    (mocked test rigs) is treated as idle; no slot is reserved.
-
-    Returns:
-        True when a slot was reserved (caller MUST pair with
-        ``_release_enqueue_slot``); False when pipeline_status is not
-        bootstrapped.
-
-    Raises:
-        HTTPException(409): when
-            ``pipeline_status['scanning_exclusive']`` or
-            ``pipeline_status['destructive_busy']`` is set.
+    返回:
+        bool: 成功预约槽位返回 True（调用方必须在 finally 块中配对调用 `_release_enqueue_slot`）；
+              若共享锁未经初始化（如 Mock 测试环境）则返回 False。
     """
     from lightrag.exceptions import PipelineNotInitializedError
     from lightrag.kg.shared_storage import get_namespace_data, get_namespace_lock
@@ -1262,6 +1175,7 @@ async def _reserve_enqueue_slot(rag: LightRAG) -> bool:
         "pipeline_status", workspace=rag.workspace
     )
     async with pipeline_status_lock:
+        # 屏障 1：目录扫描任务正处于读写 doc_status 的分类比对阶段，拦截并发写以防数据库竞态
         if pipeline_status.get("scanning_exclusive"):
             raise HTTPException(
                 status_code=409,
@@ -1271,6 +1185,7 @@ async def _reserve_enqueue_slot(rag: LightRAG) -> bool:
                     "submitting new work."
                 ),
             )
+        # 屏障 2：管道正处于销毁阶段（全量清空或单文档删除），此时存储正被 teardown，防范写丢
         if pipeline_status.get("destructive_busy"):
             raise HTTPException(
                 status_code=409,
@@ -1280,6 +1195,7 @@ async def _reserve_enqueue_slot(rag: LightRAG) -> bool:
                     "new work."
                 ),
             )
+        # 校验通过：原子递增 pending_enqueues 计数器，告知后台扫描任务当前有请求处于 mid-flight
         pipeline_status["pending_enqueues"] = (
             pipeline_status.get("pending_enqueues", 0) + 1
         )
@@ -1287,28 +1203,11 @@ async def _reserve_enqueue_slot(rag: LightRAG) -> bool:
 
 
 async def check_pipeline_busy_or_raise(rag: LightRAG) -> None:
-    """Refuse the request with HTTP 409 when the document pipeline is busy.
+    """当文档管道忙碌（正在处理文档或执行清空/删除）时，直接抛出 HTTP 409 冲突异常。
 
-    Intended for short, fine-grained graph mutations (entity/relation
-    edit/create/delete/merge). Reads ``pipeline_status['busy']`` under
-    the namespace lock and raises immediately on contention -- it does
-    NOT set any flag, so it cannot block the pipeline itself.
-
-    ``busy`` is set by the processing loop and by destructive jobs
-    (``/documents/clear`` / per-doc delete). Both paths concurrently
-    write the same graph storages that these endpoints mutate, so a
-    409 here mirrors the existing UI guard and tells clients to wait.
-
-    A narrow race remains between this check and the underlying graph
-    write: if the pipeline transitions to busy in that window, the
-    per-edge/-node locks inside the storage layer are the last line of
-    defense. That trade-off is deliberate -- holding ``busy`` here
-    would serialise every UI edit against document ingestion, which is
-    a worse user-visible failure mode than tolerating the race.
-
-    No-op (returns silently) when ``pipeline_status`` was never
-    bootstrapped, matching the behaviour of ``_acquire_destructive_busy``
-    so test rigs without a real shared-storage Manager keep working.
+    【使用场景】
+    专用于前端对知识图谱结构进行细粒度修改的 API 接口（如实体/关系的增删改查与节点合并）。
+    在 `pipeline_status` 共享锁下检查 `busy` 标志位，避免前端人工修改与后台文档构建任务并发写入同一图存储而产生死锁或覆盖风险。
     """
     from lightrag.exceptions import PipelineNotInitializedError
     from lightrag.kg.shared_storage import get_namespace_data, get_namespace_lock
@@ -1323,6 +1222,7 @@ async def check_pipeline_busy_or_raise(rag: LightRAG) -> None:
         "pipeline_status", workspace=rag.workspace
     )
     async with pipeline_status_lock:
+        # 检查 busy 标志位：若管道正在索引或销毁存储，直接拒绝前端对图节点的修改
         if pipeline_status.get("busy"):
             raise HTTPException(
                 status_code=409,
@@ -1335,34 +1235,15 @@ async def check_pipeline_busy_or_raise(rag: LightRAG) -> None:
 
 
 async def _acquire_destructive_busy(rag: LightRAG) -> tuple[bool, str | None]:
-    """Atomically reserve the destructive busy slot for ``/documents/clear``
-    or ``/documents/delete_document``.
+    """原子性为 /documents/clear 或 delete_document 接口申请销毁性独占槽位。
 
-    Both jobs DROP storages and (for clear) remove input files.  They
-    must serialise against:
+    【排他检查屏障】
+    在 `pipeline_status_lock` 临界区内，原子性校验以下 3 项屏障：
+    1. `busy`: 当前是否有其他处理循环或销毁任务在运行；
+    2. `scanning`: 当前是否有目录扫描任务在运行；
+    3. `pending_enqueues`: 当前是否有已提交但尚未写入 doc_status 的后台入队槽位。
 
-    - any other ``busy`` work (processing loop, another destructive job),
-    - an in-flight ``scanning`` task that reads/writes doc_status and
-      INPUT/, and
-    - any ``pending_enqueues`` reservation whose bg task has not yet
-      written to doc_status — accepting the destructive job in that
-      window would drop storages while the enqueue is mid-write,
-      losing a document the client already saw success for.
-
-    All three checks happen inside a single ``pipeline_status_lock``
-    critical section together with the flag write, so a concurrent
-    enqueue/scan reservation cannot squeeze past us.
-
-    Caller is responsible for clearing both flags in its finally block.
-
-    Returns:
-        (acquired, reason).  ``acquired=True`` and ``reason=None`` on
-        success.  ``acquired=False`` with a human-readable ``reason``
-        when another writer has the lock; the caller surfaces this to
-        the client (HTTP 200 with status="busy" for these endpoints).
-
-        For test rigs where ``pipeline_status`` was never bootstrapped,
-        returns (True, None) — there is nothing to coordinate against.
+    若任一条件满足，返回 (False, 冲突原因)；否则设置 `busy=True` 和 `destructive_busy=True` 并返回 (True, None)。
     """
     from lightrag.exceptions import PipelineNotInitializedError
     from lightrag.kg.shared_storage import get_namespace_data, get_namespace_lock
@@ -1377,32 +1258,31 @@ async def _acquire_destructive_busy(rag: LightRAG) -> tuple[bool, str | None]:
         "pipeline_status", workspace=rag.workspace
     )
     async with pipeline_status_lock:
+        # 检查 busy 标志位：若管道正在索引或销毁存储，直接拒绝前端对图节点的修改
+        # 排他屏障 1：是否有其他处理循环或销毁任务在运行
         if pipeline_status.get("busy"):
             return False, "Pipeline is busy with another operation."
+        # 排他屏障 2：是否有后台目录扫描任务在运行
         if pipeline_status.get("scanning"):
             return False, (
                 "Document scan is in progress. "
                 "Wait for the scan to complete before clearing or deleting."
             )
+        # 排他屏障 3：是否有已提交但尚未写入 doc_status 的挂起入队请求（pending_enqueues > 0）
         if pipeline_status.get("pending_enqueues", 0) > 0:
             return False, (
                 "Document upload/insert is being enqueued. "
                 "Wait for in-flight work to complete before clearing or "
                 "deleting."
             )
+        # 申请成功：同时在共享状态中标记 busy=True 与 destructive_busy=True 独占锁
         pipeline_status["busy"] = True
         pipeline_status["destructive_busy"] = True
     return True, None
 
 
 async def _release_destructive_busy(rag: LightRAG) -> None:
-    """Release the destructive busy slot acquired by
-    ``_acquire_destructive_busy``.  Never raises.
-
-    Distinct from ``_release_enqueue_slot``: that helper clears
-    ``pending_enqueues`` (the upload/insert reservation), this one
-    clears ``busy + destructive_busy`` (the clear/delete reservation).
-    """
+    """释放由 `_acquire_destructive_busy` 申请的销毁性独占槽位（原子性将 busy 与 destructive_busy 均重置为 False）。"""
     from lightrag.exceptions import PipelineNotInitializedError
     from lightrag.kg.shared_storage import get_namespace_data, get_namespace_lock
 
@@ -1416,25 +1296,13 @@ async def _release_destructive_busy(rag: LightRAG) -> None:
         "pipeline_status", workspace=rag.workspace
     )
     async with pipeline_status_lock:
+        # 原子性重置 busy 与 destructive_busy 独占写标记
         pipeline_status["busy"] = False
         pipeline_status["destructive_busy"] = False
 
 
 async def _release_enqueue_slot(rag: LightRAG) -> None:
-    """Release a slot reserved by ``_reserve_enqueue_slot``.
-
-    Pure decrement; the bg task itself drives processing by calling
-    ``apipeline_process_enqueue_documents`` after enqueue (the call is
-    a cheap no-op when the loop is already busy — it just sets
-    ``request_pending``).  Drain coordination across sibling bg tasks
-    is unnecessary in the new contract: each task triggers processing
-    independently and the loop's request_pending mechanism collapses
-    duplicate triggers safely.
-
-    Decrement is clamped at 0 so a stray release (e.g. from a workspace
-    whose reservation returned False but whose bg task wrapper still
-    calls release) is harmless.  Never raises.
-    """
+    """释放由 `_reserve_enqueue_slot` 预约的入队槽位（原子性递减 pending_enqueues 计数器，下限钳制为 0）。"""
     from lightrag.exceptions import PipelineNotInitializedError
     from lightrag.kg.shared_storage import get_namespace_data, get_namespace_lock
 
@@ -1448,17 +1316,17 @@ async def _release_enqueue_slot(rag: LightRAG) -> None:
         "pipeline_status", workspace=rag.workspace
     )
     async with pipeline_status_lock:
+        # 安全递减 pending_enqueues 计数器（下限钳制为 0）
         current = pipeline_status.get("pending_enqueues", 0)
         if current > 0:
             pipeline_status["pending_enqueues"] = current - 1
 
 
 def find_existing_file_by_file_path(input_dir: Path, file_path: str) -> Path | None:
-    """Find an input-dir file whose canonical basename matches ``file_path``.
+    """在输入目录中查找其规范化文件名与候选 `file_path` 匹配的真实物理文件。
 
-    Callers pass the stored canonical ``file_path`` (already hint-stripped);
-    on-disk filenames are normalized before comparison so a hint-bearing
-    variant on disk still matches a canonical stored ``file_path``.
+    遍历 input_dir 目录下的文件，对盘上每个文件名调用 normalize_file_path 统一转换为规范基准名再比对，
+    即使盘上文件名带有解析提示（如 `report.[native].pdf`），也能精准匹配数据库中记录的规范文件名（`report.pdf`）。
     """
     if not file_path or file_path == UNKNOWN_FILE_SOURCE:
         return None
@@ -1476,7 +1344,7 @@ def find_existing_file_by_file_path(input_dir: Path, file_path: str) -> Path | N
 def canonicalize_archived_file_variant_basename(
     file_path: Path | str, *, strip_archive_suffix: bool = False
 ) -> str:
-    """Canonical basename for original files and numbered archive variants."""
+    """提取原始文件或带有归档变体后缀（如 `_001` 或 10 位以上时间戳）的标准规范化基准文件名。"""
     name = Path(file_path).name
     path = Path(name)
     stem = (
@@ -1488,20 +1356,7 @@ def canonicalize_archived_file_variant_basename(
 
 
 def _file_path_for_parsed_artifact_dir(dir_name: str) -> str | None:
-    """Return the canonical source basename for a parser artifact dir.
-
-    Recognized layouts (suffix list in
-    :data:`lightrag.constants.PARSED_ARTIFACT_DIR_SUFFIXES`):
-
-    - ``<basename>.parsed[_NNN]/``        — sidecar output (every engine)
-    - ``<basename>.mineru_raw[_NNN]/``    — MinerU preserved raw bundle
-    - ``<basename>.docling_raw[_NNN]/``   — Docling preserved raw bundle
-
-    Raw bundles are preserved across re-parses for cache reuse and on-demand
-    diagnostics; they are cleaned only when the user deletes the document
-    with ``delete_file=True`` so the raw artifacts and source file go away
-    together.
-    """
+    """从解析器生成的中间产物目录名（如 `.parsed`, `.mineru_raw`, `.docling_raw`）中还原出原始文件的规范化文件名。"""
     stripped = ARCHIVED_FILE_SUFFIX_RE.sub("", dir_name)
     for suffix in PARSED_ARTIFACT_DIR_SUFFIXES:
         if stripped.endswith(suffix):
@@ -1515,7 +1370,16 @@ def delete_file_variants_by_file_path(
     input_dir: Path,
     file_path: str | None,
 ) -> tuple[list[str], list[str]]:
-    """Delete input/__parsed__ source files matching a canonical ``file_path``."""
+    """物理删除输入目录 `input/` 及解析产物目录 `input/__parsed__/` 中所有匹配指定规范化文件名的相关文件与中间产物目录。
+
+    【安全与清理步骤】
+    1. 规范化候选 file_path，排除非法或未知来源；
+    2. 遍历输入目录及 __parsed__ 目录；
+    3. 匹配对应的源文件变体（如 `_001` 或时间戳变体）及解析产物子目录（如 `.parsed`, `.mineru_raw`）；
+    4. 调用 validate_file_path_security 验证每个待删除路径的安全合法性；
+    5. 对文件执行 unlink()，对产物目录执行 shutil.rmtree() 物理清理；
+    6. 收集已被成功删除的相对路径列表与删除过程中产生的错误信息。
+    """
     if not file_path:
         return [], []
     canonical = normalize_file_path(file_path)
@@ -1528,6 +1392,7 @@ def delete_file_variants_by_file_path(
     candidate_dirs = [input_dir, input_dir / PARSED_DIR_NAME]
     input_dir_resolved = input_dir.resolve()
 
+    # 循环遍历输入物理目录 `input/` 与中间产物目录 `input/__parsed__/`
     for candidate_dir in candidate_dirs:
         try:
             candidates = list(candidate_dir.iterdir())
@@ -1549,6 +1414,7 @@ def delete_file_variants_by_file_path(
                 ):
                     continue
 
+                # 安全校验：校验待删除的物理路径合法性，严格防御 Path Traversal 越界删除风险
                 safe_candidate = validate_file_path_security(
                     candidate.name, candidate_dir
                 )
@@ -1557,6 +1423,7 @@ def delete_file_variants_by_file_path(
                     continue
 
                 try:
+                    # 物理 unlink 删除磁盘源文件或归档变体文件
                     safe_candidate.unlink()
                     deleted_files.append(
                         str(safe_candidate.relative_to(input_dir_resolved))
@@ -1573,6 +1440,7 @@ def delete_file_variants_by_file_path(
                 ):
                     continue
 
+                # 安全校验：校验待删除的物理路径合法性，严格防御 Path Traversal 越界删除风险
                 safe_candidate = validate_file_path_security(
                     candidate.name, candidate_dir
                 )
@@ -1581,6 +1449,7 @@ def delete_file_variants_by_file_path(
                     continue
 
                 try:
+                    # 物理 rmtree 递归删除解析器生成的中间产物目录（如 .parsed, .mineru_raw）
                     shutil.rmtree(safe_candidate)
                     deleted_files.append(
                         str(safe_candidate.relative_to(input_dir_resolved))
@@ -1625,18 +1494,16 @@ async def pipeline_enqueue_file(
     track_id: str = None,
     from_scan: bool = False,
 ) -> tuple[bool, str]:
-    """Add a file to the queue for processing
+    """将磁盘上已保存的文件添加至文档处理队列（状态设为 PENDING_PARSE，延迟解析至 Worker 阶段）。
 
-    Args:
-        rag: LightRAG instance
-        file_path: Path to the saved file
-        track_id: Optional tracking ID, if not provided will be generated
-        from_scan: True only when invoked by the scan-owned background task,
-            which already holds ``pipeline_status["scanning"]``.  Forwarded to
-            ``apipeline_enqueue_documents`` so the scan can enqueue the files
-            it just discovered without tripping the scanning guard there.
-    Returns:
-        tuple: (success: bool, track_id: str)
+    【处理流程与步骤】
+    1. 自动生成或校验传入的 track_id；
+    2. 获取文件物理大小以备异常日志记录；
+    3. 调用 resolve_parser_directives 解析文件名中的引擎与切块指令（如 `[mineru]`）；
+    4. 校验并覆盖自定义切块参数，通过 _validate_effective_chunk_overlap 确保重叠 Token 数小于切块尺寸；
+    5. 编码引擎参数为 parse_engine 字段，调用 rag.apipeline_enqueue_documents 将文档设为 PENDING_PARSE 状态写入数据库；
+    6. 若检测到同名重复文件（返回值 None），自动调用 move_file_to_parsed_dir 将重复文件隔离移动到 __parsed__ 归档目录；
+    7. 捕获任何入队异常，写入错误日志并记录 error_documents 供后续重试。
     """
 
     # Generate track_id if not provided
@@ -1654,6 +1521,7 @@ async def pipeline_enqueue_file(
             file_size = 0
 
         try:
+            # 步骤 1：解析文件名中包含的解析引擎及切块指令（例如 `img.[mineru].png`）
             directives = resolve_parser_directives(file_path)
         except FilenameParserHintError as e:
             error_files = [
@@ -1729,8 +1597,10 @@ async def pipeline_enqueue_file(
             }
             if hint_chunk_options is not None:
                 enqueue_kwargs["chunk_options"] = hint_chunk_options
+            # 步骤 2：调用底层管道写入 PENDING_PARSE 记录；若返回 None 表示检测到同名内容重复
             enqueue_result = await rag.apipeline_enqueue_documents("", **enqueue_kwargs)
             if enqueue_result is None:
+                # 同名内容重复：调用 move_file_to_parsed_dir 将文件隔离移动至 __parsed__ 归档目录
                 try:
                     await move_file_to_parsed_dir(file_path)
                 except Exception as move_error:
@@ -1786,13 +1656,7 @@ async def pipeline_enqueue_file(
 
 
 async def pipeline_index_file(rag: LightRAG, file_path: Path, track_id: str = None):
-    """Index a file with track_id
-
-    Args:
-        rag: LightRAG instance
-        file_path: Path to the saved file
-        track_id: Optional tracking ID
-    """
+    """单文件入队处理：调用 `pipeline_enqueue_file` 完成入队后，立即触发 `apipeline_process_enqueue_documents` 启动后台索引处理管道。"""
     try:
         success, _ = await pipeline_enqueue_file(rag, file_path, track_id)
         if success:
@@ -1809,24 +1673,13 @@ async def pipeline_index_files(
     track_id: str = None,
     from_scan: bool = False,
 ):
-    """Index multiple files sequentially to avoid high CPU load
-
-    Args:
-        rag: LightRAG instance
-        file_paths: Paths to the files to index
-        track_id: Optional tracking ID to pass to all files
-        from_scan: True only when invoked by the scan-owned background task.
-            Forwarded to ``pipeline_enqueue_file`` so the per-file enqueue
-            calls bypass the scanning guard inside
-            ``apipeline_enqueue_documents`` (whose ``scanning`` flag the
-            scan task itself owns).
-    """
+    """多文件顺序入队处理：使用 `get_pinyin_sort_key` 将文件列表按中文拼音字母表排序，随后依次入队，防止并发解析导致系统 CPU 负载过高。"""
     if not file_paths:
         return
     try:
         enqueued = False
 
-        # Use get_pinyin_sort_key for Chinese pinyin sorting
+        # 使用拼音排序（get_pinyin_sort_key）按中文拼音字母表顺序排列文件列表，保障多文件入队逻辑的顺序一致性
         sorted_file_paths = sorted(
             file_paths, key=lambda p: get_pinyin_sort_key(str(p))
         )
@@ -1861,28 +1714,10 @@ _STRATEGY_TO_PROCESS_OPTION: Dict[str, str] = {
 def _resolve_text_chunking(
     chunking: Optional[TextChunkingConfig], rag: LightRAG
 ) -> tuple[str, dict]:
-    """Freeze a ``chunking`` request into ``(process_options, chunk_options)``.
+    """将请求提交的 `chunking` 配置冻结解析为处理管道所需的 `(process_options, chunk_options)` 执行快照。
 
-    When ``chunking`` is ``None`` this reproduces today's behavior exactly:
-    fixed-token strategy with the snapshot built from
-    ``rag.addon_params['chunker']``.
-
-    Otherwise the validated, strategy-specific params are merged into the
-    selected strategy's sub-dict. ``chunk_token_size`` rides along inside
-    ``params`` like any other key — every strategy (F included, after the
-    ``process_single_document`` cleanup) reads its size from its own
-    sub-dict, with the top-level snapshot value as the shared fallback.
-
-    Raises:
-        ValueError: when the request lowers ``chunk_token_size`` below the
-            *effective* ``chunk_overlap_token_size``.  The overlap is often
-            inherited from ``addon_params``/env (the overlay fills
-            ``fixed_token``/``recursive_character``/``paragraph_semantic``
-            overlap with ``CHUNK_*_OVERLAP_SIZE`` / ``CHUNK_OVERLAP_SIZE``),
-            so this can only be checked here against the resolved snapshot,
-            not in the request model.  Callers on the request path invoke
-            this synchronously so the failure surfaces as HTTP 422 before any
-            background work is scheduled.
+    若请求中未提供 chunking，完全复现默认固定 Token 切块逻辑；
+    若提交了特定策略参数，将其合并至对应的策略子字典中，并调用 _validate_effective_chunk_overlap 与 _validate_effective_semantic_amount 进行强类型同步校验。
     """
     if chunking is None:
         # No request-driven config: reproduce today's behavior verbatim,
@@ -1906,15 +1741,9 @@ def _resolve_text_chunking(
 def _validate_effective_chunk_overlap(
     chunk_options: dict, strategy_key: str, strategy_name: str
 ) -> None:
-    """Reject a resolved snapshot whose overlap is >= its chunk size.
+    """校验合并后的切块重叠 Token 数量必须严格小于切块 Token 总尺寸。
 
-    Operates on the fully-resolved ``chunk_options`` so it catches the case
-    the request model cannot: ``chunk_token_size`` supplied in the request
-    while ``chunk_overlap_token_size`` is inherited from addon_params/env
-    (e.g. ``chunk_token_size=50`` with the default overlap ``100``).  The
-    effective size is the strategy sub-dict value, falling back to the
-    top-level snapshot size; the effective overlap is the sub-dict value
-    (``semantic_vector`` carries none, so it is skipped).
+    排除字符硬分割模式（split_by_character_only=True），对常规 Token 切块提取有效切块大小与重叠大小并比对；若重叠尺寸 >= 切块尺寸，同步抛出 ValueError（由 HTTP 422 捕获）。
     """
     sub = chunk_options.get(strategy_key) or {}
     # Fixed-token delimiter-only mode (split_by_character set AND
@@ -1948,17 +1777,7 @@ def _validate_effective_chunk_overlap(
 
 
 def _validate_effective_semantic_amount(chunk_options: dict, strategy_key: str) -> None:
-    """Reject a resolved semantic_vector snapshot whose breakpoint amount
-    exceeds the percentile/gradient ceiling.
-
-    Uses the *effective* ``breakpoint_threshold_type`` from the merged
-    snapshot — the request model cannot, because the type may be inherited
-    from ``addon_params``/``CHUNK_V_BREAKPOINT_THRESHOLD_TYPE`` while the
-    request overrides only ``breakpoint_threshold_amount``. ``percentile`` /
-    ``gradient`` feed ``np.percentile`` (q must be in ``[0, 100]``);
-    ``standard_deviation`` / ``interquartile`` are multipliers with no upper
-    bound, so a request amount > 100 is valid for them.
-    """
+    """校验合并后的语义向量切块策略阈值（在 percentile 或 gradient 模式下，数值必须严格在 (0, 100] 百分比区间内）。"""
     if strategy_key != "semantic_vector":
         return
     sub = chunk_options.get(strategy_key) or {}
@@ -1982,15 +1801,12 @@ async def pipeline_index_texts(
     track_id: str = None,
     chunking: Optional[TextChunkingConfig] = None,
 ):
-    """Index a list of texts with track_id
+    """校验并索引纯文本列表，将文本及其关联来源入队并自动启动后台文档处理管道。
 
-    Args:
-        rag: LightRAG instance
-        texts: The texts to index
-        file_sources: Sources of the texts
-        track_id: Optional tracking ID
-        chunking: Optional chunking strategy + params (already validated by
-            the request model); when None, default fixed-token chunking is used
+    【校验要求】
+    1. texts 列表不能为空；
+    2. file_sources 列表长度必须与 texts 一一对应；
+    3. 规范化后的 file_sources 不能包含 UNKNOWN_FILE_SOURCE，且必须按基准文件名保持唯一。
     """
     if not texts:
         return
@@ -2018,12 +1834,29 @@ async def pipeline_index_texts(
 async def run_scanning_process(
     rag: LightRAG, doc_manager: DocumentManager, track_id: str = None
 ):
-    """Background task to scan and index documents
+    """扫描输入目录并自动入队索引新文件的后台异步处理协程。
 
-    Args:
-        rag: LightRAG instance
-        doc_manager: DocumentManager instance
-        track_id: Optional tracking ID to pass to all scanned files
+    【详细处理阶段】
+    阶段一：文件检索与去重
+    1. 调用 doc_manager.scan_directory_for_new_files 遍历输入目录下的新文件；
+    2. 按拼音字母表顺序排序，并按规范化基准名分组；
+    3. 优先保留带有显式解析引擎提示的文件（如 `abc.[mineru].pdf`），其余同名文件记录警告日志并调用 move_file_to_parsed_dir 移动至归档目录。
+
+    阶段二：状态比对与分类
+    1. 比对数据库中的 `doc_status` 记录，将文件划分为：
+       - `processed_files`: 已成功处理（PROCESSED），跳过并移动至归档目录；
+       - `FAILED (无 full_docs)`: 上次提取失败的残留存根，删除旧存根并加入 `new_files` 重试；
+       - `resume_files`: 属于未完成状态（PARSING, PROCESSING, ANALYZING, PENDING），直接通过处理循环恢复执行；
+       - `new_files`: 无历史记录的全新文件，通过标准入队流程处理。
+
+    阶段三：释放独占排他锁
+    1. 文件分类与数据库比对完成后，原子性将 `pipeline_status["scanning_exclusive"]` 置为 False；
+    2. 允许外部用户在此期间并发提交上传请求，而不会发生数据库竞态。
+
+    阶段四：顺序入队与管道触发
+    1. 调用 pipeline_index_files 按拼音顺序入队 `new_files`；
+    2. 若存在 `resume_files`，显式调用 apipeline_process_enqueue_documents 驱动后台管道继续处理；
+    3. 在 finally 块中确保重置 `scanning` 与 `scanning_exclusive` 标志位。
     """
     # The scan endpoint set ``scanning=True`` AND
     # ``scanning_exclusive=True`` synchronously before scheduling this
@@ -2052,6 +1885,7 @@ async def run_scanning_process(
         pass
 
     try:
+        # 阶段一：扫描输入目录中所有可以路由解析的文件
         new_files = doc_manager.scan_directory_for_new_files()
         total_files = len(new_files)
         logger.info(f"Found {total_files} files to index.")
@@ -2194,6 +2028,7 @@ async def run_scanning_process(
             # the processing phase is handled by
             # apipeline_enqueue_documents' in-batch dedup, identical to
             # the upload-during-busy case.
+            # 阶段三：分类比对完毕，立即释放 scanning_exclusive 排他锁，解封外部上传并发
             if pipeline_status is not None and pipeline_status_lock is not None:
                 async with pipeline_status_lock:
                     pipeline_status["scanning_exclusive"] = False
@@ -2203,6 +2038,7 @@ async def run_scanning_process(
             # internally invokes apipeline_process_enqueue_documents, which
             # selects work by doc_status state and so will also pick up any
             # resume_files in the same run.
+            # 阶段四：按拼音顺序依次将新文件入队并驱动后台索引管道
             if new_files:
                 await pipeline_index_files(
                     rag,
@@ -2238,6 +2074,7 @@ async def run_scanning_process(
             # No new files to index — classification is trivially done;
             # release ``scanning_exclusive`` before driving the queue so
             # concurrent uploads can land while process_enqueue runs.
+            # 阶段三：分类比对完毕，立即释放 scanning_exclusive 排他锁，解封外部上传并发
             if pipeline_status is not None and pipeline_status_lock is not None:
                 async with pipeline_status_lock:
                     pipeline_status["scanning_exclusive"] = False
@@ -2266,7 +2103,18 @@ async def background_delete_documents(
     delete_file: bool = False,
     delete_llm_cache: bool = False,
 ):
-    """Background task to delete multiple documents"""
+    """批量异步删除文档的后台协程。
+
+    【详细删除步骤】
+    1. 在 `pipeline_status` 中更新当前删除任务进度元数据（job_name, batchs, cur_batch, latest_message）；
+    2. 遍历待删除文档 ID 列表：
+       - 检查用户是否触发了取消请求（`cancellation_requested`），若取消则中断后续文档删除；
+       - 调用 `rag.adelete_by_doc_id` 从 KV 存储、向量数据库与知识图谱中删除该文档关联的节点、边和 Embedding；
+       - 若指定 `delete_llm_cache=True`，同步清理该文档的 LLM 响应提取缓存；
+       - 若指定 `delete_file=True`，调用 `delete_file_variants_by_file_path` 物理删除输入目录及 `__parsed__` 目录下的物理源文件与解析中间产物；
+    3. 完成后重置 `busy` 与 `destructive_busy` 独占标志；
+    4. 检查是否有在删除期间保留的挂起写请求（`request_pending`），若有则自动触发 `apipeline_process_enqueue_documents` 驱动管道处理。
+    """
     from lightrag.kg.shared_storage import (
         get_namespace_data,
         get_namespace_lock,
@@ -2290,6 +2138,7 @@ async def background_delete_documents(
     # pending_enqueues>0 atomically.  Here we only update the
     # job-info fields; the busy reservation was acquired by the
     # endpoint and is released in the finally block below.
+    # 步骤 1：初始化删除任务进度与日志元数据
     async with pipeline_status_lock:
         pipeline_status.update(
             {
@@ -2311,6 +2160,7 @@ async def background_delete_documents(
 
     try:
         # Loop through each document ID and delete them one by one
+        # 步骤 2：逐个循环执行文档及其关联数据的删除（支持中途取消）
         for i, doc_id in enumerate(doc_ids, 1):
             # Check for cancellation at the start of each document deletion
             async with pipeline_status_lock:
@@ -2476,32 +2326,16 @@ def create_document_routes(
         "/scan", response_model=ScanResponse, dependencies=[Depends(combined_auth)]
     )
     async def scan_for_new_documents(background_tasks: BackgroundTasks):
-        """
-        Trigger the scanning process for new documents.
+        """手动触发输入目录扫描任务（POST /documents/scan）。
 
-        Refuses to start a new scan with
-        ``status='scanning_skipped_pipeline_busy'`` (and does not
-        schedule a background task) when any of these is set:
+    【并发检查】
+    在共享锁下原子性检查：
+    - pipeline_status["busy"]: 管道忙碌中则拒绝（返回 status="scanning_skipped_pipeline_busy"）；
+    - pipeline_status["scanning"]: 已有扫描任务运行中则拒绝；
+    - pipeline_status["pending_enqueues"] > 0: 有正在入队的请求则拒绝。
 
-        - ``pipeline_status["busy"]`` — the processing loop or another
-          destructive job is running.
-        - ``pipeline_status["scanning"]`` — another scan is already
-          running (any phase: classification or processing).
-        - ``pipeline_status["pending_enqueues"] > 0`` — an /upload,
-          /text or /texts endpoint has reserved a slot whose bg task
-          has not yet written to doc_status; starting a scan now would
-          race scan's classification reads against that pending write.
-
-        Both ``scanning`` and ``scanning_exclusive`` are acquired
-        synchronously here so a subsequent fast-follow request hits the
-        guard rather than racing against the not-yet-started task.
-        ``run_scanning_process`` clears ``scanning_exclusive`` once
-        classification is done, allowing concurrent uploads to land
-        while the scan-driven processing finishes.
-
-        Returns:
-            ScanResponse: A response object containing the scanning status and track_id
-        """
+    检查通过后同步设置 `scanning=True` 和 `scanning_exclusive=True`，并将 `run_scanning_process` 添加至 FastAPI 后台任务。
+    """
         from lightrag.exceptions import PipelineNotInitializedError
         from lightrag.kg.shared_storage import get_namespace_data, get_namespace_lock
 
@@ -2601,78 +2435,19 @@ def create_document_routes(
     async def upload_to_input_dir(
         background_tasks: BackgroundTasks, file: UploadFile = File(...)
     ):
-        """
-        Upload a file to the input directory and index it.
+        """上传文件到输入目录并启动后台索引管道（POST /documents/upload）。
 
-        This API endpoint accepts a file through an HTTP POST request, checks if the
-        uploaded file is of a supported type, saves it in the specified input directory,
-        indexes it for retrieval, and returns a success status with relevant details.
-
-        **File Size Limit:**
-        - Configurable via `MAX_UPLOAD_SIZE` environment variable (default: 100MB)
-        - Set to `None` or `0` for unlimited upload size
-        - Returns HTTP 413 (Request Entity Too Large) if file exceeds limit
-
-        **Duplicate Detection Behavior:**
-
-        This endpoint handles two types of duplicate scenarios differently:
-
-        1. **Filename Duplicate (Synchronous Detection)**:
-           - Detected immediately, before any file is written.
-           - File name is treated as the unique document key.  Both
-             ``doc_status`` and the INPUT directory are checked under the
-             canonical (parser-hint stripped) basename so ``abc.docx`` and
-             ``abc.[native].docx`` map to the same record.
-           - **HTTP 409** is returned when a same-name record already exists.
-             The response detail names the conflict source ("Document
-             storage already contains ..." or "Input directory already
-             contains ...").  Clients must delete the existing document
-             (``DELETE /documents/{doc_id}``) before re-uploading; there is
-             no longer a 200 ``status="duplicated"`` soft-fail response.
-
-        2. **Content Duplicate (Asynchronous Detection)**:
-           - Detected during background processing after content extraction
-           - Returns `status="success"` with a new track_id immediately
-           - The duplicate is detected later when processing the file content
-           - Use `/documents/track_status/{track_id}` to check the final result:
-             - Document will have `status="FAILED"`
-             - `error_msg` contains "Content already exists. Original doc_id: xxx"
-             - `metadata.is_duplicate=true` with reference to original document
-             - `metadata.original_doc_id` points to the existing document
-             - `metadata.original_track_id` shows the original upload's track_id
-
-        **Why Different Behavior?**
-        - Filename check is fast (simple lookup), done synchronously
-        - Content extraction is expensive (PDF/DOCX parsing), done asynchronously
-        - This design prevents blocking the client during expensive operations
-
-        **Concurrency Constraint:**
-        - The endpoint refuses with HTTP 409 only while one of the
-          following exclusive-writer states is set:
-          ``pipeline_status["scanning_exclusive"]`` (a scan is in its
-          classification phase, reading and possibly mutating doc_status)
-          or ``pipeline_status["destructive_busy"]`` (``/documents/clear``
-          or per-doc delete is dropping storages / removing input files).
-          Wait for the running job to finish before re-submitting.
-        - ``busy=True`` from the processing loop, and a scan in its
-          processing phase (``scanning=True`` with
-          ``scanning_exclusive=False``), do NOT block uploads — uploads
-          are accepted concurrently and the running pipeline picks them
-          up via its ``request_pending`` mechanism.
-
-        Args:
-            background_tasks: FastAPI BackgroundTasks for async processing
-            file (UploadFile): The file to be uploaded. It must have an allowed extension.
-
-        Returns:
-            InsertResponse: A response object containing the upload status and a message.
-                - status="success": File accepted and queued for processing
-
-        Raises:
-            HTTPException: 400 unsupported file type, 409 same-name
-                conflict or scan-classifying / destructive job in
-                flight, 413 file too large, 500 other errors.
-        """
+    【详细步骤与防护】
+    1. 调用 `_reserve_enqueue_slot` 预约入队槽位（防范扫描分类与销毁任务竞态）；
+    2. 调用 `sanitize_filename` 清洗文件名防御 Path Traversal 路径遍历攻击；
+    3. 校验扩展名路由支持（`is_supported_file`）与客户端请求中的解析提示格式；
+    4. 预检文件尺寸是否超出配置的 `MAX_UPLOAD_SIZE` 限制（超限抛出 HTTP 413）；
+    5. **严格前置同名校验**：在数据库 `doc_status` 和磁盘 `input_dir` 中校验规范化文件名是否已存在（若已存在抛出 HTTP 409 冲突异常，要求用户显式删除后再上传）；
+    6. 使用 `aiofiles.open` 异步流式写入磁盘，每次读取 1MB 缓冲区，写入过程中实时监控文件总字节数；
+    7. 若中途写超限，触发清理逻辑自动调用 `file_path.unlink()` 删除磁盘临时文件并抛出 HTTP 413；
+    8. 写入成功后生成以 `upload_` 为前缀的唯一追踪 `track_id`；
+    9. 将 `pipeline_index_file` 作为后台任务添加至 FastAPI 后台任务队列，并在任务完成时释放入队槽位。
+    """
         slot_reserved = False
         try:
             # Reject upload while a scan is in its CLASSIFICATION
@@ -2685,9 +2460,11 @@ def create_document_routes(
             # ``scanning_exclusive=False``) are permitted: the running
             # loop's ``request_pending`` mechanism picks up our doc
             # after the current batch.
+            # 步骤 1：调用 _reserve_enqueue_slot 预约写槽位，防范扫描分类与销毁竞态
             slot_reserved = await _reserve_enqueue_slot(rag)
 
             # Sanitize filename to prevent Path Traversal attacks
+            # 步骤 2：调用 sanitize_filename 清理文件名，严格防御 Path Traversal 路径遍历攻击
             safe_filename = sanitize_filename(file.filename, doc_manager.input_dir)
 
             try:
@@ -2731,6 +2508,7 @@ def create_document_routes(
             # accept the upload.  Replacing an existing document requires an
             # explicit DELETE first; we no longer write a "duplicated" 200
             # response that silently no-ops.
+            # 步骤 3：数据库同名前置校验 —— 检查 doc_status 中是否已有同名记录（同名触发 HTTP 409）
             existing_doc_data = await get_existing_doc_by_file_path_candidates(
                 rag.doc_status, file_path
             )
@@ -2769,6 +2547,7 @@ def create_document_routes(
             needs_cleanup = False # 标志位：若文件超大需在最后删除未写完的磁盘文件。
 
             # aiofiles.open: 异步打开文件，避免在文件写入时阻塞 FastAPI 的单线程异步事件循环。
+            # 步骤 5：使用 aiofiles 异步流式分块写入磁盘（1MB 缓冲区），实时监控已写字节数，超限抛出 413 并物理清理
             async with aiofiles.open(file_path, "wb") as out_file:
                 while True:
                     # 异步从上传流中读取 1MB 的块数据。
@@ -2853,36 +2632,19 @@ def create_document_routes(
     async def insert_text(
         request: InsertTextRequest, background_tasks: BackgroundTasks
     ):
-        """
-        Insert text into the RAG system.
+        """向 RAG 系统中插入单条纯文本文档（POST /documents/text）。
 
-        This endpoint allows you to insert text data into the RAG system for later retrieval
-        and use in generating responses.
-
-        **Concurrency Constraint:**
-        - Refuses with HTTP 409 only while
-          ``pipeline_status["scanning_exclusive"]`` (a scan is in its
-          classification phase) or ``pipeline_status["destructive_busy"]``
-          (clear / per-doc delete is in flight) is set.  ``busy=True``
-          from the processing loop, and a scan in its processing phase,
-          do NOT block — the running pipeline picks up the new doc via
-          ``request_pending``.
-
-        Args:
-            request (InsertTextRequest): The request body containing the text to be inserted.
-            background_tasks: FastAPI BackgroundTasks for async processing
-
-        Returns:
-            InsertResponse: A response object containing the status of the operation.
-
-        Raises:
-            HTTPException: 400 invalid file_source, 409 same-name conflict
-                or scan/destructive job in flight, 500 other errors.
-        """
+    【执行步骤】
+    1. 预约入队槽位 `_reserve_enqueue_slot`；
+    2. 校验 `file_source` 来源标识有效性及数据库同名防重；
+    3. 调用 `_resolve_text_chunking` 校验切块配置（非法参数同步抛出 HTTP 422）；
+    4. 生成 `insert_` 前缀的 track_id 并将 `pipeline_index_texts` 提交至后台任务执行。
+    """
         slot_reserved = False
         try:
             # Reject text insertion while a scan is in progress AND reserve
             # a pending-enqueue slot — see /upload for the rationale.
+            # 步骤 1：调用 _reserve_enqueue_slot 预约写槽位，防范扫描分类与销毁竞态
             slot_reserved = await _reserve_enqueue_slot(rag)
 
             # Check if file_source already exists in doc_status storage
@@ -2957,37 +2719,19 @@ def create_document_routes(
     async def insert_texts(
         request: InsertTextsRequest, background_tasks: BackgroundTasks
     ):
-        """
-        Insert multiple texts into the RAG system.
+        """向 RAG 系统中批量插入多条纯文本文档（POST /documents/texts）。
 
-        This endpoint allows you to insert multiple text entries into the RAG system
-        in a single request.
-
-        **Concurrency Constraint:**
-        - Refuses with HTTP 409 only while
-          ``pipeline_status["scanning_exclusive"]`` (a scan is in its
-          classification phase) or ``pipeline_status["destructive_busy"]``
-          (clear / per-doc delete is in flight) is set.  ``busy=True``
-          from the processing loop, and a scan in its processing phase,
-          do NOT block — the running pipeline picks up the new docs via
-          ``request_pending``.
-
-        Args:
-            request (InsertTextsRequest): The request body containing the list of texts.
-            background_tasks: FastAPI BackgroundTasks for async processing
-
-        Returns:
-            InsertResponse: A response object containing the status of the operation.
-
-        Raises:
-            HTTPException: 400 invalid file_sources, 409 same-name
-                conflict or scan/destructive job in flight, 500 other
-                errors.
-        """
+    【执行步骤】
+    1. 预约入队槽位 `_reserve_enqueue_slot`；
+    2. 校验 `file_sources` 列表与 `texts` 数量匹配度，校验来源名称规范性与列表内部唯一性；
+    3. 对每个来源校验数据库同名记录；
+    4. 解析并验证切块配置，提交后台批量索引。
+    """
         slot_reserved = False
         try:
             # Reject batch text insertion while a scan is in progress AND
             # reserve a pending-enqueue slot — see /upload for the rationale.
+            # 步骤 1：调用 _reserve_enqueue_slot 预约写槽位，防范扫描分类与销毁竞态
             slot_reserved = await _reserve_enqueue_slot(rag)
 
             # Check if any file_sources already exist in doc_status storage
@@ -3077,38 +2821,16 @@ def create_document_routes(
         "", response_model=ClearDocumentsResponse, dependencies=[Depends(combined_auth)]
     )
     async def clear_documents():
-        """
-        Clear all documents from the RAG system.
+        """清空系统中的所有文档、实体、关系、向量存储与物理文件（DELETE /documents）。
 
-        This endpoint deletes all documents, entities, relationships, and files from the system.
-        It uses the storage drop methods to properly clean up all data and removes all files
-        from the input directory.
-
-        **Concurrency Constraint:**
-        - Atomically reserves the destructive slot (sets ``busy=True``
-          and ``destructive_busy=True``) before dropping anything.
-          Refuses with ``status="busy"`` when ANY of these is set:
-          ``pipeline_status["busy"]`` (processing loop or another
-          destructive job in flight), ``pipeline_status["scanning"]``
-          (a scan is anywhere in its lifecycle), or
-          ``pipeline_status["pending_enqueues"] > 0`` (an /upload,
-          /text or /texts has reserved a slot whose bg task has not
-          yet written to doc_status).
-
-        Returns:
-            ClearDocumentsResponse: A response object containing the status and message.
-                - status="success":           All documents and files were successfully cleared.
-                - status="partial_success":   Document clear job exit with some errors.
-                - status="busy":              Operation could not be completed because another
-                  writer (busy / scanning / pending enqueue) holds the pipeline.
-                - status="fail":              All storage drop operations failed, with message
-                - message: Detailed information about the operation results, including counts
-                  of deleted files and any errors encountered.
-
-        Raises:
-            HTTPException: Raised when a serious error occurs during the clearing process,
-                          with status code 500 and error details in the detail field.
-        """
+    【销毁控制与清理流程】
+    1. 调用 `_acquire_destructive_busy` 原子性申请销毁独占锁（若有任何并发写/扫描/入队则返回 status="busy"）；
+    2. 初始化 `pipeline_status` 清空进度与日志；
+    3. 并发调用 `text_chunks`, `full_docs`, `full_entities`, `full_relations`, `entity_chunks`, `relation_chunks`, `entities_vdb`, `relationships_vdb`, `chunks_vdb`, `chunk_entity_relation_graph`, `doc_status` 的 `drop()` 方法；
+    4. 收集各存储后端的销毁结果与错误日志；
+    5. 遍历 `input_dir` 输入目录，物理删除目录下的文件；
+    6. 在 finally 块中释放 `busy` 和 `destructive_busy` 独占锁。
+    """
         from lightrag.kg.shared_storage import (
             get_namespace_data,
             get_namespace_lock,
@@ -3122,14 +2844,7 @@ def create_document_routes(
             "pipeline_status", workspace=rag.workspace
         )
 
-        # Atomically reserve the destructive slot.  Checks busy +
-        # scanning + pending_enqueues>0 in a single critical section
-        # before flipping busy=True and destructive_busy=True together.
-        # ``destructive_busy`` blocks reservation and the enqueue
-        # last-line guard: clear is about to drop every storage and
-        # remove every input file, so a concurrent upload accepted in
-        # this window would write to storages mid-drop and silently
-        # lose the document.
+        # 步骤 1：原子性锁定销毁独占写锁（busy=True, destructive_busy=True），检查并发写/扫描/入队状态
         acquired, reason = await _acquire_destructive_busy(rag)
         if not acquired:
             return ClearDocumentsResponse(status="busy", message=reason)
@@ -3174,11 +2889,13 @@ def create_document_routes(
                     "Starting to drop storage components"
                 )
 
+            # 步骤 2：收集所有 11 个存储组件（KV、向量、图数据库、doc_status）的 drop() 任务
             for storage in storages:
                 if storage is not None:
                     drop_tasks.append(storage.drop())
 
             # Wait for all drop tasks to complete
+            # 步骤 3：并发异步执行所有存储后端的清理销毁任务
             drop_results = await asyncio.gather(*drop_tasks, return_exceptions=True)
 
             # Check for errors and log results
@@ -3302,29 +3019,11 @@ def create_document_routes(
         response_model=PipelineStatusResponse,
     )
     async def get_pipeline_status() -> PipelineStatusResponse:
-        """
-        Get the current status of the document indexing pipeline.
+        """获取当前文档索引管道的实时运行状态与运行日志历史（GET /documents/pipeline_status）。
 
-        This endpoint returns information about the current state of the document processing pipeline,
-        including the processing status, progress information, and history messages.
-
-        Returns:
-            PipelineStatusResponse: A response object containing:
-                - autoscanned (bool): Whether auto-scan has started
-                - busy (bool): Whether the pipeline is currently busy
-                - job_name (str): Current job name (e.g., indexing files/indexing texts)
-                - job_start (str, optional): Job start time as ISO format string
-                - docs (int): Total number of documents to be indexed
-                - batchs (int): Number of batches for processing documents
-                - cur_batch (int): Current processing batch
-                - request_pending (bool): Flag for pending request for processing
-                - latest_message (str): Latest message from pipeline processing
-                - history_messages (List[str], optional): List of history messages (limited to latest 1000 entries,
-                  with truncation message if more than 1000 messages exist)
-
-        Raises:
-            HTTPException: If an error occurs while retrieving pipeline status (500)
-        """
+    读取共享锁命名空间中的运行指标，提取全量命名空间更新标志矩阵（update_status），
+    将历史消息列表截断限制为最新 1000 条（避免巨型日志传输），并格式化 `job_start` ISO 时间戳。
+    """
         try:
             from lightrag.kg.shared_storage import (
                 get_namespace_data,
@@ -3401,23 +3100,11 @@ def create_document_routes(
         "", response_model=DocsStatusesResponse, dependencies=[Depends(combined_auth)]
     )
     async def documents() -> DocsStatusesResponse:
-        """
-        Get the status of all documents in the system. This endpoint is deprecated; use /documents/paginated instead.
-        To prevent excessive resource consumption, a maximum of 1,000 records is returned.
+        """获取系统所有文档的状态列表（GET /documents，已弃用，推荐使用 /documents/paginated）。
 
-        This endpoint retrieves the current status of all documents, grouped by their
-        processing status (PENDING, PROCESSING, PREPROCESSED, PROCESSED, FAILED). The results are
-        limited to 1000 total documents with fair distribution across all statuses.
-
-        Returns:
-            DocsStatusesResponse: A response object containing a dictionary where keys are
-                                DocStatus values and values are lists of DocStatusResponse
-                                objects representing documents in each status category.
-                                Maximum 1000 documents total will be returned.
-
-        Raises:
-            HTTPException: If an error occurs while retrieving document statuses (500).
-        """
+    并发查询 PENDING, PARSING, ANALYZING, PROCESSING, PREPROCESSED, PROCESSED, FAILED 等 7 种状态下的文档，
+    采用 **Round-Robin (轮询公平分配算法)** 在各状态间均匀抽取最多 1000 条记录返回。
+    """
         try:
             statuses = (
                 DocStatus.PENDING,
@@ -3519,50 +3206,17 @@ def create_document_routes(
         delete_request: DeleteDocRequest,
         background_tasks: BackgroundTasks,
     ) -> DeleteDocByIdResponse:
-        """
-        Delete documents and all their associated data by their IDs using background processing.
+        """按 ID 批量删除文档及其所有关联数据的后台任务接口（DELETE /documents/delete_document）。
 
-        Deletes specific documents and all their associated data, including their status,
-        text chunks, vector embeddings, and any related graph data. When requested,
-        cached LLM extraction responses are removed after graph deletion/rebuild completes.
-        The deletion process runs in the background to avoid blocking the client connection.
-
-        This operation is irreversible and will interact with the pipeline status.
-
-        **Concurrency Constraint:**
-        - Atomically reserves the destructive slot (sets ``busy=True``
-          and ``destructive_busy=True``) **synchronously** before
-          returning ``deletion_started``, so a /scan or /upload that
-          arrives before the bg task runs cannot race the delete.
-          Refuses with ``status="busy"`` when ANY of these is set:
-          ``pipeline_status["busy"]``, ``pipeline_status["scanning"]``,
-          or ``pipeline_status["pending_enqueues"] > 0``.
-
-        Args:
-            delete_request (DeleteDocRequest): The request containing the document IDs and deletion options.
-            background_tasks: FastAPI BackgroundTasks for async processing
-
-        Returns:
-            DeleteDocByIdResponse: The result of the deletion operation.
-                - status="deletion_started": The document deletion has been initiated in the background.
-                - status="busy": Another writer (busy / scanning / pending enqueue) holds the
-                  pipeline; nothing scheduled, retry after the running job finishes.
-
-        Raises:
-            HTTPException:
-              - 500: If an unexpected internal error occurs during initialization.
-        """
+    【销毁锁控制】
+    在返回 `deletion_started` 响应之前，**同步**调用 `_acquire_destructive_busy` 锁定销毁锁，
+    防止在后台删除协程启动前其他上传或扫描任务插入竞态。随后将 `background_delete_documents` 提交至后台并发运行。
+    """
         doc_ids = delete_request.doc_ids
 
         slot_acquired = False
         try:
-            # Atomically reserve the destructive slot BEFORE returning
-            # ``deletion_started``.  Without this, the bg task would set
-            # destructive_busy only when it later runs — leaving a
-            # window where a /scan or /upload can race the delete after
-            # the client has already received success.  The check
-            # covers busy + scanning + pending_enqueues>0 in a single
-            # critical section.
+            # 步骤 1：在返回 deletion_started 响应前，同步锁定销毁独占写锁（busy=True, destructive_busy=True）
             acquired, reason = await _acquire_destructive_busy(rag)
             if not acquired:
                 return DeleteDocByIdResponse(
@@ -3609,21 +3263,7 @@ def create_document_routes(
         dependencies=[Depends(combined_auth)],
     )
     async def clear_cache(request: ClearCacheRequest):
-        """
-        Clear all cache data from the LLM response cache storage.
-
-        This endpoint clears all cached LLM responses regardless of mode.
-        The request body is accepted for API compatibility but is ignored.
-
-        Args:
-            request (ClearCacheRequest): The request body (ignored for compatibility).
-
-        Returns:
-            ClearCacheResponse: A response object containing the status and message.
-
-        Raises:
-            HTTPException: If an error occurs during cache clearing (500).
-        """
+        """清空系统中的 LLM 响应提取缓存（POST /documents/clear_cache）。"""
         try:
             # Call the aclear_cache method (no modes parameter)
             await rag.aclear_cache()
@@ -3643,24 +3283,7 @@ def create_document_routes(
         dependencies=[Depends(combined_auth)],
     )
     async def get_track_status(track_id: str) -> TrackStatusResponse:
-        """
-        Get the processing status of documents by tracking ID.
-
-        This endpoint retrieves all documents associated with a specific tracking ID,
-        allowing users to monitor the processing progress of their uploaded files or inserted texts.
-
-        Args:
-            track_id (str): The tracking ID returned from upload, text, or texts endpoints
-
-        Returns:
-            TrackStatusResponse: A response object containing:
-                - track_id: The tracking ID
-                - documents: List of documents associated with this track_id
-                - total_count: Total number of documents for this track_id
-
-        Raises:
-            HTTPException: If track_id is invalid (400) or an error occurs (500).
-        """
+        """根据 tracking ID 查询关联文档的处理进度与按状态汇总的统计数据（GET /documents/track_status/{track_id}）。"""
         try:
             # Validate track_id
             if not track_id or not track_id.strip():
@@ -3719,25 +3342,14 @@ def create_document_routes(
     async def get_documents_paginated(
         request: DocumentsRequest,
     ) -> PaginatedDocsResponse:
-        """
-        Get documents with pagination support.
+        """支持分页、多状态组合筛选与自定义排序的高性能文档状态查询接口（POST /documents/paginated）。
 
-        This endpoint retrieves documents with pagination, filtering, and sorting capabilities.
-        It provides better performance for large document collections by loading only the
-        requested page of data.
-
-        Args:
-            request (DocumentsRequest): The request body containing pagination parameters
-
-        Returns:
-            PaginatedDocsResponse: A response object containing:
-                - documents: List of documents for the current page
-                - pagination: Pagination information (page, total_count, etc.)
-                - status_counts: Count of documents by status for all documents
-
-        Raises:
-            HTTPException: If an error occurs while retrieving documents (500).
-        """
+    【性能与执行优化】
+    1. 生成 8 位 Trace ID 记录该次查询日志；
+    2. 并行使用 `asyncio.create_task` 发起底层数据库的分页记录查询与全量状态计数汇总；
+    3. 使用 `_timed_call` 与 `performance_timing_log` 精确记录查询和响应数据拼装耗时；
+    4. 转换计算 `PaginationInfo` 元数据（页码、总页数、是否有前/后页）。
+    """
         trace_id = uuid4().hex[:8]
         request_start = time.perf_counter()
         status_filter_value = (
@@ -3787,6 +3399,7 @@ def create_document_routes(
                 return result
 
             query_task_create_start = time.perf_counter()
+            # 步骤 1：并行创建异步任务（1. 数据库记录分页查询；2. 全量文档状态数量统计）
             docs_task = asyncio.create_task(
                 _timed_call(
                     "get_docs_paginated",
@@ -3814,6 +3427,7 @@ def create_document_routes(
             )
 
             query_await_start = time.perf_counter()
+            # 步骤 2：并行等待数据查询与统计任务完成
             (documents_with_ids, total_count), status_counts = await asyncio.gather(
                 docs_task, status_counts_task
             )
@@ -3898,18 +3512,7 @@ def create_document_routes(
         dependencies=[Depends(combined_auth)],
     )
     async def get_document_status_counts() -> StatusCountsResponse:
-        """
-        Get counts of documents by status.
-
-        This endpoint retrieves the count of documents in each processing status
-        (PENDING, PROCESSING, PROCESSED, FAILED) for all documents in the system.
-
-        Returns:
-            StatusCountsResponse: A response object containing status counts
-
-        Raises:
-            HTTPException: If an error occurs while retrieving status counts (500).
-        """
+        """获取系统中各处理状态下的文档总数统计（GET /documents/status_counts）。"""
         try:
             status_counts = await rag.doc_status.get_all_status_counts()
             return StatusCountsResponse(status_counts=status_counts)
@@ -3925,30 +3528,7 @@ def create_document_routes(
         dependencies=[Depends(combined_auth)],
     )
     async def reprocess_failed_documents(background_tasks: BackgroundTasks):
-        """
-        Reprocess failed and pending documents.
-
-        This endpoint triggers the document processing pipeline which automatically
-        picks up and reprocesses documents in the following statuses:
-        - FAILED: Documents that failed during previous processing attempts
-        - PENDING: Documents waiting to be processed
-        - PROCESSING: Documents with abnormally terminated processing (e.g., server crashes)
-
-        This is useful for recovering from server crashes, network errors, LLM service
-        outages, or other temporary failures that caused document processing to fail.
-
-        The processing happens in the background and can be monitored by checking the
-        pipeline status. The reprocessed documents retain their original track_id from
-        initial upload, so use their original track_id to monitor progress.
-
-        Returns:
-            ReprocessResponse: Response with status and message.
-                track_id is always empty string because reprocessed documents retain
-                their original track_id from initial upload.
-
-        Raises:
-            HTTPException: If an error occurs while initiating reprocessing (500).
-        """
+        """触发后台文档管道自动重新处理处于 FAILED、PENDING 或中断状态的文档（POST /documents/reprocess_failed）。"""
         try:
             # Start the reprocessing in the background
             # Note: Reprocessed documents retain their original track_id from initial upload
@@ -3971,26 +3551,10 @@ def create_document_routes(
         dependencies=[Depends(combined_auth)],
     )
     async def cancel_pipeline():
-        """
-        Request cancellation of the currently running pipeline.
+        """请求优雅取消当前正在运行的文档处理管道（POST /documents/cancel_pipeline）。
 
-        This endpoint sets a cancellation flag in the pipeline status. The pipeline will:
-        1. Check this flag at key processing points
-        2. Stop processing new documents
-        3. Cancel all running document processing tasks
-        4. Mark all PROCESSING documents as FAILED with reason "User cancelled"
-
-        The cancellation is graceful and ensures data consistency. Documents that have
-        completed processing will remain in PROCESSED status.
-
-        Returns:
-            CancelPipelineResponse: Response with status and message
-                - status="cancellation_requested": Cancellation flag has been set
-                - status="not_busy": Pipeline is not currently running
-
-        Raises:
-            HTTPException: If an error occurs while setting cancellation flag (500).
-        """
+    在共享锁中将 `pipeline_status["cancellation_requested"]` 置为 True，处理循环将在下个关键检查点优雅停止，并将未完成文档置为 FAILED。
+    """
         try:
             from lightrag.kg.shared_storage import (
                 get_namespace_data,

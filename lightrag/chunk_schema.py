@@ -19,7 +19,7 @@ chunk_schema.py - 文本块模式工具函数
 【为什么需要这个文件？】
 分块器和管道都需要相同的规范化规则，
 将这些规则集中在一处确保一致性。
-"""
+
   mutated; the cleaned string is only used to build the extraction prompt.
 
 The clean function is intentionally conservative: it only strips
